@@ -248,6 +248,26 @@ class TestChooseK(unittest.TestCase):
             attraction._AT_BLOCK_ELEMENTS = old_blk
         np.testing.assert_array_equal(chunked, ref)
 
+    def test_all_sources_pairwise_lp_matches_knn_query(self):
+        """All-sources pairwise_lp path in at/guide matches ToroidalNN.query."""
+        rng = np.random.default_rng(21)
+        pos = rng.random((48, 8))
+        val = ((pos - 0.5) ** 2).sum(axis=1)
+        q = rng.random((30, 8))
+        for p in (1.0, 0.5, 0.25):
+            with self.subTest(p=p):
+                model_all = attraction.InverseDistance(k=48, p=p).fit(pos, val)
+                # Reference via k = n - 1 + manual check, or compare against direct query
+                assert model_all._index is not None
+                ids, dist = model_all._index.query(k=48, queries=q)
+                w = dist ** (-model_all.power)
+                est_ref = np.einsum("qk,qk->q", w, val[ids]) / w.sum(axis=1)
+                np.testing.assert_allclose(model_all.at(q), est_ref, rtol=1e-12, atol=1e-12)
+                est_g, grad_g = model_all.guide(q)
+                np.testing.assert_allclose(est_g, est_ref, rtol=1e-12, atol=1e-12)
+                self.assertEqual(grad_g.shape, q.shape)
+                self.assertTrue(np.all(np.isfinite(grad_g)))
+
 
 if __name__ == "__main__":
     unittest.main()

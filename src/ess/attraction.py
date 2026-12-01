@@ -44,6 +44,7 @@ leave-one-out rank correlation as its `trust` in $[0, 1]$.
 
 import numpy as np
 from torann import ToroidalNN
+from torann import brute as _torann_brute
 from torann import rust as _torann_rust
 
 from . import geometry
@@ -127,13 +128,35 @@ class InverseDistance:
             return np.zeros(queries.shape[0], dtype=np.float64)
 
         q = np.mod(queries, 1.0)
-        kk = min(self.k, self._val.shape[0])
+        m = self._val.shape[0]
+        kk = min(self.k, m)
+        all_sources = kk >= m
         mean_val = float(self._val.mean())
         out = np.full(queries.shape[0], mean_val, dtype=np.float64)
         step = max(1, _AT_BLOCK_ELEMENTS // max(1, kk))
 
         for lo in range(0, q.shape[0], step):
             hi = min(lo + step, q.shape[0])
+            blk = out[lo:hi]
+            if all_sources:
+                raw = _torann_brute.pairwise_lp(q[lo:hi], self._pos, p=self.p)
+                dist = raw if self.p == 1.0 else np.power(raw, 1.0 / self.p)
+                exact = dist <= 0.0
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    w = np.where(exact, 0.0, dist ** (-self.power))
+                total = w.sum(axis=1)
+                ok = total > 0
+                if ok.any():
+                    blk[ok] = np.einsum("qk,k->q", w[ok], self._val) / total[ok]
+                hit = exact.any(axis=1)
+                if hit.any():
+                    hit_exact = exact[hit]
+                    blk[hit] = (
+                        np.einsum("qk,k->q", hit_exact.astype(np.float64), self._val)
+                        / hit_exact.sum(axis=1)
+                    )
+                continue
+
             ids, dist = self._index.query(k=kk, queries=q[lo:hi])
 
             missing = ids < 0
@@ -145,7 +168,6 @@ class InverseDistance:
                 w = np.where(exact | missing, 0.0, dist ** (-self.power))
 
             total = w.sum(axis=1)
-            blk = out[lo:hi]
             ok = total > 0
             if ok.any():
                 blk[ok] = np.einsum("qk,qk->q", w[ok], f_near[ok]) / total[ok]
@@ -197,7 +219,70 @@ class InverseDistance:
             return np.zeros(queries.shape[0], dtype=np.float64), out
 
         q = np.mod(queries, 1.0)
-        kk = min(self.k, self._val.shape[0])
+        m = self._val.shape[0]
+        kk = min(self.k, m)
+        wd = _torann_rust.weighted_directions
+
+        if kk >= m:
+            est = np.full(queries.shape[0], float(self._val.mean()), dtype=np.float64)
+            all_ids = np.arange(m, dtype=np.int64)
+            step = max(1, _AT_BLOCK_ELEMENTS // max(1, m))
+            np_step = max(1, _AT_BLOCK_ELEMENTS // max(1, m * max(dim, 1)))
+            for lo in range(0, q.shape[0], step):
+                hi = min(lo + step, q.shape[0])
+                q_blk = q[lo:hi]
+                raw = _torann_brute.pairwise_lp(q_blk, self._pos, p=self.p)
+                dist = raw if self.p == 1.0 else np.power(raw, 1.0 / self.p)
+                exact = dist <= 0.0
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    w = np.where(exact, 0.0, dist ** (-self.power))
+                total = w.sum(axis=1)
+                est_blk = est[lo:hi]
+                ok = total > 0
+                if ok.any():
+                    est_blk[ok] = np.einsum("qk,k->q", w[ok], self._val) / total[ok]
+                hit = exact.any(axis=1)
+                if hit.any():
+                    hit_exact = exact[hit]
+                    est_blk[hit] = (
+                        np.einsum("qk,k->q", hit_exact.astype(np.float64), self._val)
+                        / hit_exact.sum(axis=1)
+                    )
+                rows = np.flatnonzero(ok & ~hit)
+                if rows.size == 0:
+                    continue
+                if wd is not None and rows.size * m * dim >= _KERNEL_MIN_WORK:
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        coef = np.where(
+                            w[rows] > 0.0,
+                            w[rows] / total[rows, None]
+                            * (self._val[None, :] - est_blk[rows, None]) / dist[rows],
+                            0.0,
+                        )
+                    b_ids = np.tile(all_ids, (rows.size, 1))
+                    weights = np.ascontiguousarray(-self.power * coef, dtype=np.float64)
+                    (out[lo:hi][rows],) = wd(
+                        self._pos, np.ascontiguousarray(q_blk[rows]), b_ids, weights[None]
+                    )
+                else:
+                    for r_lo in range(0, rows.size, np_step):
+                        r = rows[r_lo : r_lo + np_step]
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            coef = np.where(
+                                w[r] > 0.0,
+                                w[r] / total[r, None]
+                                * (self._val[None, :] - est_blk[r, None]) / dist[r],
+                                0.0,
+                            )
+                        disp = q_blk[r, None, :] - self._pos[None, :, :]
+                        disp -= np.round(disp)
+                        grad = np.sign(disp)
+                        norms = np.maximum(np.abs(grad).sum(axis=2, keepdims=True), 1e-9)
+                        out[lo:hi][r] = -self.power * np.einsum(
+                            "qk,qkd->qd", coef, grad / norms
+                        )
+            return est, out
+
         ids, dist = self._index.query(k=kk, queries=q)
         missing = ids < 0
         safe = np.where(missing, 0, ids)
@@ -220,7 +305,6 @@ class InverseDistance:
 
         rows = np.flatnonzero(ok & ~hit)
         step = max(1, _AT_BLOCK_ELEMENTS // max(1, ids.shape[1] * dim))
-        wd = _torann_rust.weighted_directions
         for lo in range(0, rows.size, step):
             r = rows[lo : lo + step]
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -306,12 +390,16 @@ def leave_one_out(positions, values, ks=None, power: float = 2.0,
     if n > max_queries:
         rows = np.sort(np.random.default_rng(seed).choice(n, max_queries, replace=False))
     k_max = min(cand[-1] + 1, n)
-    index = ToroidalNN(
-        seed=seed, p=geometry.check_p(p),
-        brute_threshold=n + 1 if k_max >= n else None).fit(pos, k=k_max)
-    ids, dist = index.query(k=k_max, queries=pos[rows])
-    ids = np.asarray(ids)
-    dist = np.asarray(dist, dtype=np.float64)
+    p_checked = geometry.check_p(p)
+    if k_max >= n:
+        raw = _torann_brute.pairwise_lp(pos[rows], pos, p=p_checked)
+        dist = raw if p_checked == 1.0 else np.power(raw, 1.0 / p_checked)
+        ids = np.broadcast_to(np.arange(n, dtype=np.int64), dist.shape)
+    else:
+        index = ToroidalNN(seed=seed, p=p_checked).fit(pos, k=k_max)
+        ids_q, dist_q = index.query(k=k_max, queries=pos[rows])
+        ids = np.asarray(ids_q)
+        dist = np.asarray(dist_q, dtype=np.float64)
     dist = np.where((ids == rows[:, None]) | (ids < 0) | (dist < buffer), np.inf, dist)
     order = np.argsort(dist, axis=1, kind="stable")
     ids = np.take_along_axis(ids, order, axis=1)

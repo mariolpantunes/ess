@@ -29,7 +29,7 @@ import math
 import time
 
 import numpy as np
-from torann import ToroidalNN
+from torann import CSRNeighbours, ToroidalNN
 from torann import rust as _torann_rust
 
 from . import attraction, geometry, samplers
@@ -563,6 +563,7 @@ def _smart_init(
 #: Counted as `block_ids.size * D` -- the elements the tensor would have had
 #: -- because that, not the row count, is what the kernel is avoiding.
 _KERNEL_MIN_WORK = 200_000
+_CSR_KERNEL_MIN_WORK = 32_000
 
 #: Elements per intermediate array in the force kernel (~64 MB in
 #: float64). The kernel materialises several $(\text{rows}, m, D)$
@@ -745,6 +746,144 @@ def _compute_forces(
 
         force_cap = 1000.0
         forces[lo:hi] = np.exp(np.minimum(m_i, np.log(force_cap))) * net
+
+    return forces
+
+
+def _compute_forces_csr(
+    active: np.ndarray,
+    all_data: np.ndarray,
+    csr: CSRNeighbours,
+    radius: float,
+    metric_fn: collections.abc.Callable,
+    rng: np.random.Generator,
+    **metric_kwargs,
+) -> np.ndarray:
+    r"""Net repulsive force on each active point from a zero-padding CSR neighbour list.
+
+    Equivalent to `_compute_forces` on `ToroidalNN.query_radius(radius, pad=True)`,
+    but consumes `ToroidalNN.query_radius_csr(radius)` directly so clustered
+    anchors never pay for dense ``-1``/``inf`` padding.
+
+    Args:
+        active (np.ndarray): Active positions, shape $(M, D)$, in $[0, 1)$.
+        all_data (np.ndarray): All positions (static + active), indexed by
+            the global ids in `csr.ids`.
+        csr (CSRNeighbours): CSR neighbour list ``(indptr, ids, distances)``.
+        radius (float): Interaction radius $R$ used to normalise distances.
+        metric_fn (Callable): Log-space force law $\log f(\hat{d})$.
+        rng (np.random.Generator): Generator for tie-breaking noise.
+        **metric_kwargs: Extra arguments for `metric_fn`.
+
+    Returns:
+        np.ndarray: Net force vectors, shape $(M, D)$.
+    """
+    indptr = csr.indptr
+    ids = csr.ids
+    dists = csr.distances
+    m, dim = active.shape
+    forces = np.zeros_like(active)
+    if ids.size == 0 or m == 0:
+        return forces
+
+    counts = np.diff(indptr)
+    non_empty = np.flatnonzero(counts > 0)
+    if non_empty.size == 0:
+        return forces
+
+    starts = indptr[:-1][non_empty]
+    d_hat = dists / radius
+    log_mag = metric_fn(d_hat, **metric_kwargs)
+    m_ne = np.maximum.reduceat(log_mag, starts)
+    m_row = np.zeros(m, dtype=np.float64)
+    m_row[non_empty] = m_ne
+    weights = np.exp(log_mag - np.repeat(m_row, counts))
+
+    stacked = dists < 1e-9
+    force_cap_log = np.log(1000.0)
+    wd = _torann_rust.weighted_directions
+    # CSR has no padding, so its edge count is smaller than a padded matrix's
+    # cell count; NumPy's CSR gather/reduceat loses to `wd` much earlier.
+    use_wd = (
+        wd is not None
+        and not np.any(stacked)
+        and ids.size * dim >= _CSR_KERNEL_MIN_WORK
+    )
+
+    if use_wd and wd is not None:
+        ne_counts = counts[non_empty]
+        max_k = int(ne_counts.max())
+        groups: list[np.ndarray]
+        if non_empty.size * max_k <= 2 * ids.size:
+            groups = [non_empty]
+        else:
+            # Skewed degrees (clustered anchors): split low vs high degree so
+            # neither group wastes padding when packing for the Rust kernel.
+            thresh = max(8, int(np.median(ne_counts)) * 2)
+            groups = [
+                sub for sub in (non_empty[ne_counts <= thresh], non_empty[ne_counts > thresh])
+                if sub.size > 0
+            ]
+
+        single_group = len(groups) == 1
+        for sub in groups:
+            sub_counts = counts[sub]
+            sub_max = int(sub_counts.max())
+            for lo, hi in _row_blocks(sub.size, sub_max, dim):
+                rows = sub[lo:hi]
+                r_counts = counts[rows]
+                r_max = int(r_counts.max())
+                total_e = int(r_counts.sum())
+                row_of_edge = np.repeat(np.arange(rows.size, dtype=np.int64), r_counts)
+                cum = np.cumsum(r_counts) - r_counts
+                col_of_edge = np.arange(total_e, dtype=np.int64) - np.repeat(cum, r_counts)
+
+                b_ids = np.full((rows.size, r_max), -1, dtype=np.int64)
+                b_w = np.zeros((rows.size, r_max), dtype=np.float64)
+                if single_group and lo == 0 and hi == sub.size:
+                    b_ids[row_of_edge, col_of_edge] = ids
+                    b_w[row_of_edge, col_of_edge] = weights
+                else:
+                    edge_idx = np.repeat(indptr[rows], r_counts) + col_of_edge
+                    b_ids[row_of_edge, col_of_edge] = ids[edge_idx]
+                    b_w[row_of_edge, col_of_edge] = weights[edge_idx]
+
+                q_pts = (
+                    active
+                    if (rows.size == m and lo == 0 and single_group)
+                    else np.ascontiguousarray(active[rows])
+                )
+                (net,) = wd(all_data, q_pts, b_ids, b_w[None])
+                forces[rows] = np.exp(np.minimum(m_row[rows, None], force_cap_log)) * net
+        return forces
+
+    # NumPy CSR path (no padding): also handles coincident-point noise via `rng`.
+    edge_budget = max(1, _FORCE_BLOCK_ELEMENTS // max(dim, 1))
+    lo = 0
+    while lo < m:
+        hi = lo + 1
+        while hi < m and int(indptr[hi + 1] - indptr[lo]) <= edge_budget:
+            hi += 1
+        e_lo, e_hi = int(indptr[lo]), int(indptr[hi])
+        if e_hi > e_lo:
+            b_counts = counts[lo:hi]
+            b_ne = np.flatnonzero(b_counts > 0)
+            b_starts = indptr[lo:hi][b_ne] - e_lo
+            row_of_edge = np.repeat(np.arange(hi - lo, dtype=np.int64), b_counts)
+            disp = active[lo:hi][row_of_edge] - all_data[ids[e_lo:e_hi]]
+            disp -= np.round(disp)
+            b_stacked = stacked[e_lo:e_hi]
+            if np.any(b_stacked):
+                noise = rng.standard_normal(size=disp.shape)
+                noise /= np.abs(noise).sum(axis=1, keepdims=True) + 1e-9
+                disp = np.where(b_stacked[:, None], noise, disp)
+            grad = np.sign(disp)
+            norms = np.abs(grad).sum(axis=1, keepdims=True)
+            wdir = (grad / np.maximum(norms, 1e-9)) * weights[e_lo:e_hi, None]
+            net = np.zeros((hi - lo, dim), dtype=np.float64)
+            net[b_ne] = np.add.reduceat(wdir, b_starts, axis=0)
+            forces[lo:hi] = np.exp(np.minimum(m_row[lo:hi, None], force_cap_log)) * net
+        lo = hi
 
     return forces
 
@@ -962,8 +1101,11 @@ def _esa(
 
         for epochs_used in range(1, epochs + 1):
             started = time.perf_counter()
+            csr: CSRNeighbours | None = None
+            ids: np.ndarray | None = None
+            dists: np.ndarray | None = None
             if search_mode == "radius":
-                ids, dists = index.query_radius(radius, pad=True)
+                csr = index.query_radius_csr(radius)
             else:
                 ids, dists = index.query(k=k)
             _accumulate(timers, "query_s", started)
@@ -971,9 +1113,18 @@ def _esa(
             # The distance from each point to its nearest other point, read
             # off the query. Radius mode reports nothing beyond the radius,
             # so a point alone inside it counts as one radius away.
-            near = dists.min(axis=1)
-            isolated = ~np.isfinite(near)
-            near[isolated] = radius
+            if csr is not None:
+                counts = np.diff(csr.indptr)
+                isolated = counts == 0
+                near = np.full(current_n, radius, dtype=np.float64)
+                non_empty = ~isolated
+                if np.any(non_empty):
+                    near[non_empty] = csr.distances[csr.indptr[:-1][non_empty]]
+            else:
+                assert dists is not None
+                near = dists.min(axis=1)
+                isolated = ~np.isfinite(near)
+                near[isolated] = radius
             gap = float(np.quantile(near, GAP_QUANTILE))
             progress = (not np.all(isolated)) and (gap > best_gap * (1.0 + GAP_IMPROVE))
             if progress:
@@ -997,10 +1148,17 @@ def _esa(
             both_streak = 0 if progress else both_streak + 1
 
             started = time.perf_counter()
-            forces = _compute_forces(
-                active, all_data, ids, dists, radius, metric_fn, rng,
-                **metric_kwargs,
-            )
+            if csr is not None:
+                forces = _compute_forces_csr(
+                    active, all_data, csr, radius, metric_fn, rng,
+                    **metric_kwargs,
+                )
+            else:
+                assert ids is not None and dists is not None
+                forces = _compute_forces(
+                    active, all_data, ids, dists, radius, metric_fn, rng,
+                    **metric_kwargs,
+                )
             f_max = float(np.max(np.abs(forces).sum(axis=1)))
             f_norm = geometry.lp_norm(forces, p, axis=1)[:, None]
             unit_step = np.where(
@@ -1102,7 +1260,9 @@ def _esa(
                         replaced += 1
                         moved = True
                 if moved:
-                    index.update(active)
+                    moved_idx = np.fromiter(moved_rows, dtype=np.int64, count=len(moved_rows))
+                    cand_ids = index.ids[index.n_static :]
+                    index.update(cand_ids[moved_idx], active[moved_idx])
                 prev_moved = moved
             _accumulate(timers, "replace_s", started)
 

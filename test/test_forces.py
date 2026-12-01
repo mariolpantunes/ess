@@ -13,6 +13,7 @@ import math
 import sys
 import typing
 import unittest
+import unittest.mock
 
 import numpy as np
 
@@ -20,6 +21,7 @@ from ess import geometry
 from ess.ess import (
     METRIC_REGISTRY,
     _compute_forces,
+    _compute_forces_csr,
     _rank_normalise,
     _row_blocks,
     esa,
@@ -918,3 +920,74 @@ class TestBounds(unittest.TestCase):
                         np.all(np.diff(vals) >= -1e-15),
                         f"non-monotone quantile for d={d}, p={p}",
                     )
+
+
+class TestCSRForces(unittest.TestCase):
+    """`_compute_forces_csr` matches `_compute_forces` on padded radius queries."""
+
+    def test_csr_forces_match_padded_uniform_and_clustered(self):
+        import torann
+
+        ess_mod = sys.modules["ess.ess"]
+        for clustered in (False, True):
+            with self.subTest(clustered=clustered):
+                rng = np.random.default_rng(7 if clustered else 3)
+                dim = 16
+                if clustered:
+                    centers = rng.uniform(0.1, 0.9, size=(3, dim))
+                    static = np.mod(
+                        centers[rng.integers(0, 3, size=180)]
+                        + rng.normal(0.0, 0.03, size=(180, dim)),
+                        1.0,
+                    )
+                else:
+                    static = rng.random((180, dim))
+                active = rng.random((120, dim))
+                all_data = np.vstack([static, active])
+                r = geometry.radius_for_count(dim, 300, target=16, p=1.0)
+                idx = torann.ToroidalNN(seed=0, p=1.0).fit(static, active, radius=r)
+                ids_p, dists_p = idx.query_radius(r, pad=True)
+                csr = idx.query_radius_csr(r)
+
+                f_pad = _compute_forces(
+                    active, all_data, ids_p, dists_p, r, softened_inverse_force,
+                    np.random.default_rng(0),
+                )
+                f_csr = _compute_forces_csr(
+                    active, all_data, csr, r, softened_inverse_force,
+                    np.random.default_rng(0),
+                )
+                np.testing.assert_allclose(f_csr, f_pad, rtol=1e-12, atol=1e-12)
+
+                # Also verify pure-NumPy CSR path matches padded path.
+                with unittest.mock.patch.object(ess_mod, "_CSR_KERNEL_MIN_WORK", 10**12):
+                    f_csr_np = _compute_forces_csr(
+                        active, all_data, csr, r, softened_inverse_force,
+                        np.random.default_rng(0),
+                    )
+                np.testing.assert_allclose(f_csr_np, f_pad, rtol=1e-12, atol=1e-12)
+
+    def test_csr_forces_empty_and_stacked(self):
+        import torann
+
+        active = np.array([[0.2, 0.3], [0.2, 0.3], [0.8, 0.8]])
+        empty_csr = torann.CSRNeighbours(
+            indptr=np.zeros(4, dtype=np.int64),
+            ids=np.empty(0, dtype=np.int64),
+            distances=np.empty(0, dtype=np.float64),
+        )
+        out_empty = _compute_forces_csr(
+            active, active, empty_csr, 0.1, softened_inverse_force, np.random.default_rng(0),
+        )
+        np.testing.assert_array_equal(out_empty, np.zeros_like(active))
+
+        # Stacked points (distance 0) must produce finite non-zero tie-break forces.
+        idx = torann.ToroidalNN(seed=0, p=1.0).fit(np.empty((0, 2)), active, radius=0.05)
+        csr = idx.query_radius_csr(0.05)
+        out_stacked = _compute_forces_csr(
+            active, active, csr, 0.05, softened_inverse_force, np.random.default_rng(42),
+        )
+        self.assertTrue(np.all(np.isfinite(out_stacked)))
+        self.assertGreater(float(np.abs(out_stacked[0]).sum()), 0.0)
+        self.assertGreater(float(np.abs(out_stacked[1]).sum()), 0.0)
+        np.testing.assert_array_equal(out_stacked[2], np.zeros(2))
