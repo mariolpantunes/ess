@@ -928,7 +928,6 @@ class TestCSRForces(unittest.TestCase):
     def test_csr_forces_match_padded_uniform_and_clustered(self):
         import torann
 
-        ess_mod = sys.modules["ess.ess"]
         for clustered in (False, True):
             with self.subTest(clustered=clustered):
                 rng = np.random.default_rng(7 if clustered else 3)
@@ -958,14 +957,6 @@ class TestCSRForces(unittest.TestCase):
                     np.random.default_rng(0),
                 )
                 np.testing.assert_allclose(f_csr, f_pad, rtol=1e-12, atol=1e-12)
-
-                # Also verify pure-NumPy CSR path matches padded path.
-                with unittest.mock.patch.object(ess_mod, "_CSR_KERNEL_MIN_WORK", 10**12):
-                    f_csr_np = _compute_forces_csr(
-                        active, all_data, csr, r, softened_inverse_force,
-                        np.random.default_rng(0),
-                    )
-                np.testing.assert_allclose(f_csr_np, f_pad, rtol=1e-12, atol=1e-12)
 
     def test_csr_forces_empty_and_stacked(self):
         import torann

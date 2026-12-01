@@ -44,8 +44,7 @@ leave-one-out rank correlation as its `trust` in $[0, 1]$.
 
 import numpy as np
 from torann import ToroidalNN
-from torann import brute as _torann_brute
-from torann import rust as _torann_rust
+from torann import native as _torann_native
 
 from . import geometry
 
@@ -139,8 +138,7 @@ class InverseDistance:
             hi = min(lo + step, q.shape[0])
             blk = out[lo:hi]
             if all_sources:
-                raw = _torann_brute.pairwise_lp(q[lo:hi], self._pos, p=self.p)
-                dist = raw if self.p == 1.0 else np.power(raw, 1.0 / self.p)
+                dist = _torann_native.pairwise_lp(q[lo:hi], self._pos, p=self.p, rooted=True)
                 exact = dist <= 0.0
                 with np.errstate(divide="ignore", invalid="ignore"):
                     w = np.where(exact, 0.0, dist ** (-self.power))
@@ -221,7 +219,6 @@ class InverseDistance:
         q = np.mod(queries, 1.0)
         m = self._val.shape[0]
         kk = min(self.k, m)
-        wd = _torann_rust.weighted_directions
 
         if kk >= m:
             est = np.full(queries.shape[0], float(self._val.mean()), dtype=np.float64)
@@ -231,8 +228,7 @@ class InverseDistance:
             for lo in range(0, q.shape[0], step):
                 hi = min(lo + step, q.shape[0])
                 q_blk = q[lo:hi]
-                raw = _torann_brute.pairwise_lp(q_blk, self._pos, p=self.p)
-                dist = raw if self.p == 1.0 else np.power(raw, 1.0 / self.p)
+                dist = _torann_native.pairwise_lp(q_blk, self._pos, p=self.p, rooted=True)
                 exact = dist <= 0.0
                 with np.errstate(divide="ignore", invalid="ignore"):
                     w = np.where(exact, 0.0, dist ** (-self.power))
@@ -251,7 +247,7 @@ class InverseDistance:
                 rows = np.flatnonzero(ok & ~hit)
                 if rows.size == 0:
                     continue
-                if wd is not None and rows.size * m * dim >= _KERNEL_MIN_WORK:
+                if rows.size * m * dim >= _KERNEL_MIN_WORK:
                     with np.errstate(divide="ignore", invalid="ignore"):
                         coef = np.where(
                             w[rows] > 0.0,
@@ -261,8 +257,8 @@ class InverseDistance:
                         )
                     b_ids = np.tile(all_ids, (rows.size, 1))
                     weights = np.ascontiguousarray(-self.power * coef, dtype=np.float64)
-                    (out[lo:hi][rows],) = wd(
-                        self._pos, np.ascontiguousarray(q_blk[rows]), b_ids, weights[None]
+                    out[lo:hi][rows] = _torann_native.weighted_directions(
+                        self._pos, np.ascontiguousarray(q_blk[rows]), b_ids, weights
                     )
                 else:
                     for r_lo in range(0, rows.size, np_step):
@@ -312,9 +308,9 @@ class InverseDistance:
                     w[r] > 0.0,
                     w[r] / total[r, None] * (f_near[r] - est[r, None]) / dist[r],
                     0.0)
-            if wd is not None and ids[r].size * dim >= _KERNEL_MIN_WORK:
+            if ids[r].size * dim >= _KERNEL_MIN_WORK:
                 weights = np.ascontiguousarray(-self.power * coef, dtype=np.float64)
-                (out[r],) = wd(self._pos, q[r], ids[r], weights[None])
+                out[r] = _torann_native.weighted_directions(self._pos, q[r], ids[r], weights)
             else:
                 disp = q[r, None, :] - self._pos[safe[r]]
                 disp -= np.round(disp)
@@ -392,8 +388,7 @@ def leave_one_out(positions, values, ks=None, power: float = 2.0,
     k_max = min(cand[-1] + 1, n)
     p_checked = geometry.check_p(p)
     if k_max >= n:
-        raw = _torann_brute.pairwise_lp(pos[rows], pos, p=p_checked)
-        dist = raw if p_checked == 1.0 else np.power(raw, 1.0 / p_checked)
+        dist = _torann_native.pairwise_lp(pos[rows], pos, p=p_checked, rooted=True)
         ids = np.broadcast_to(np.arange(n, dtype=np.int64), dist.shape)
     else:
         index = ToroidalNN(seed=seed, p=p_checked).fit(pos, k=k_max)

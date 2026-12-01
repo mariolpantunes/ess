@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=2.0.0",
-    "torann>=0.7.0",
+    "torann>=0.8.0",
 ]
 
 [project.optional-dependencies]

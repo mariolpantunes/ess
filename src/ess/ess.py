@@ -30,7 +30,7 @@ import time
 
 import numpy as np
 from torann import CSRNeighbours, ToroidalNN
-from torann import rust as _torann_rust
+from torann import native as _torann_native
 
 from . import attraction, geometry, samplers
 
@@ -563,7 +563,6 @@ def _smart_init(
 #: Counted as `block_ids.size * D` -- the elements the tensor would have had
 #: -- because that, not the row count, is what the kernel is avoiding.
 _KERNEL_MIN_WORK = 200_000
-_CSR_KERNEL_MIN_WORK = 32_000
 
 #: Elements per intermediate array in the force kernel (~64 MB in
 #: float64). The kernel materialises several $(\text{rows}, m, D)$
@@ -721,15 +720,11 @@ def _compute_forces(
         # coincidence is close to measure-zero here, which is what makes
         # "fall back for the whole block" cheaper than splitting the pairs.
         stacked = valid & (np.where(valid, block_dists, np.inf) < 1e-9)
-        wd = _torann_rust.weighted_directions
-        kernel = (
-            wd
-            if (wd is not None
-                and not np.any(stacked)
-                and block_ids.size * active.shape[1] >= _KERNEL_MIN_WORK)
-            else None
+        use_native = (
+            not np.any(stacked)
+            and block_ids.size * active.shape[1] >= _KERNEL_MIN_WORK
         )
-        if kernel is None:
+        if not use_native:
             disp = active[lo:hi, None, :] - all_data[safe_ids]
             disp -= np.round(disp)  # toroidal wrap: shortest per axis
             if np.any(stacked):
@@ -742,7 +737,9 @@ def _compute_forces(
             directions = grad / np.maximum(norms, 1e-9)
             net = np.sum(directions * weights[..., None], axis=1)
         else:
-            (net,) = kernel(all_data, active[lo:hi], block_ids, weights[None])
+            net = _torann_native.weighted_directions(
+                all_data, active[lo:hi], block_ids, weights
+            )
 
         force_cap = 1000.0
         forces[lo:hi] = np.exp(np.minimum(m_i, np.log(force_cap))) * net
@@ -801,63 +798,11 @@ def _compute_forces_csr(
 
     stacked = dists < 1e-9
     force_cap_log = np.log(1000.0)
-    wd = _torann_rust.weighted_directions
-    # CSR has no padding, so its edge count is smaller than a padded matrix's
-    # cell count; NumPy's CSR gather/reduceat loses to `wd` much earlier.
-    use_wd = (
-        wd is not None
-        and not np.any(stacked)
-        and ids.size * dim >= _CSR_KERNEL_MIN_WORK
-    )
+    if not np.any(stacked):
+        net = csr.weighted_directions(all_data, active, weights)
+        return np.exp(np.minimum(m_row[:, None], force_cap_log)) * net
 
-    if use_wd and wd is not None:
-        ne_counts = counts[non_empty]
-        max_k = int(ne_counts.max())
-        groups: list[np.ndarray]
-        if non_empty.size * max_k <= 2 * ids.size:
-            groups = [non_empty]
-        else:
-            # Skewed degrees (clustered anchors): split low vs high degree so
-            # neither group wastes padding when packing for the Rust kernel.
-            thresh = max(8, int(np.median(ne_counts)) * 2)
-            groups = [
-                sub for sub in (non_empty[ne_counts <= thresh], non_empty[ne_counts > thresh])
-                if sub.size > 0
-            ]
-
-        single_group = len(groups) == 1
-        for sub in groups:
-            sub_counts = counts[sub]
-            sub_max = int(sub_counts.max())
-            for lo, hi in _row_blocks(sub.size, sub_max, dim):
-                rows = sub[lo:hi]
-                r_counts = counts[rows]
-                r_max = int(r_counts.max())
-                total_e = int(r_counts.sum())
-                row_of_edge = np.repeat(np.arange(rows.size, dtype=np.int64), r_counts)
-                cum = np.cumsum(r_counts) - r_counts
-                col_of_edge = np.arange(total_e, dtype=np.int64) - np.repeat(cum, r_counts)
-
-                b_ids = np.full((rows.size, r_max), -1, dtype=np.int64)
-                b_w = np.zeros((rows.size, r_max), dtype=np.float64)
-                if single_group and lo == 0 and hi == sub.size:
-                    b_ids[row_of_edge, col_of_edge] = ids
-                    b_w[row_of_edge, col_of_edge] = weights
-                else:
-                    edge_idx = np.repeat(indptr[rows], r_counts) + col_of_edge
-                    b_ids[row_of_edge, col_of_edge] = ids[edge_idx]
-                    b_w[row_of_edge, col_of_edge] = weights[edge_idx]
-
-                q_pts = (
-                    active
-                    if (rows.size == m and lo == 0 and single_group)
-                    else np.ascontiguousarray(active[rows])
-                )
-                (net,) = wd(all_data, q_pts, b_ids, b_w[None])
-                forces[rows] = np.exp(np.minimum(m_row[rows, None], force_cap_log)) * net
-        return forces
-
-    # NumPy CSR path (no padding): also handles coincident-point noise via `rng`.
+    # NumPy CSR path: handles coincident-point tie-breaking noise via `rng`.
     edge_budget = max(1, _FORCE_BLOCK_ELEMENTS // max(dim, 1))
     lo = 0
     while lo < m:
@@ -1056,15 +1001,13 @@ def _esa(
                     index, hi - lo, dim, rng, init_sampler, pool=init_pool,
                     field=field, fitness_weight=place_w, p=p,
                 )
-                if hi < current_n:
-                    index.promote(init[lo:hi])
+                index.promote(init[lo:hi])
             if current_n > rounds:
-                # The earlier rounds went into the static tier to be seen;
-                # the relaxation needs the whole batch back in the candidate
-                # tier, and a refit is the only way to say that.
-                index.fit(all_data[:cursor], init, k=k, radius=radius_hint)
-            else:
-                index.promote(init)
+                # Earlier rounds were promoted to static so later rounds see
+                # them; flush the final round and demote the whole batch back
+                # into the candidate tier in ascending ID order without refitting.
+                index.promote()
+                index.demote(np.arange(cursor, cursor + current_n, dtype=np.int64))
         else:
             # From scratch: nothing to anchor against — the first batch
             # starts straight from the space-filling sampler.
@@ -1261,7 +1204,7 @@ def _esa(
                         moved = True
                 if moved:
                     moved_idx = np.fromiter(moved_rows, dtype=np.int64, count=len(moved_rows))
-                    cand_ids = index.ids[index.n_static :]
+                    cand_ids = index.candidate_ids
                     index.update(cand_ids[moved_idx], active[moved_idx])
                 prev_moved = moved
             _accumulate(timers, "replace_s", started)
