@@ -177,7 +177,10 @@ class TestESS(unittest.TestCase):
         buckets = ("query_s", "force_s", "step_s", "update_s", "setup_s", "replace_s")
         for key in buckets:
             self.assertIn(key, stats)
-            self.assertGreater(stats[key], 0.0)
+            if key == "update_s":
+                self.assertGreaterEqual(stats[key], 0.0)
+            else:
+                self.assertGreater(stats[key], 0.0)
         accounted = sum(stats[k] for k in buckets)
         self.assertLessEqual(accounted, wall * 1.05)
         self.assertGreater(accounted, wall * 0.5)
@@ -193,7 +196,10 @@ class TestESS(unittest.TestCase):
         g_buckets = (*buckets, "guide_s")
         for key in g_buckets:
             self.assertIn(key, g_stats)
-            self.assertGreater(g_stats[key], 0.0)
+            if key == "update_s":
+                self.assertGreaterEqual(g_stats[key], 0.0)
+            else:
+                self.assertGreater(g_stats[key], 0.0)
         g_accounted = sum(g_stats[k] for k in g_buckets)
         self.assertLessEqual(g_accounted, g_wall * 1.05)
         self.assertGreater(g_accounted, g_wall * 0.7)
@@ -779,15 +785,114 @@ class TestSpaceGuidedLoop(unittest.TestCase):
                                <= np.linalg.norm(push, axis=1) + 1e-12))
         self.assertTrue(np.all(np.einsum("md,md->m", damped[5:], guide[5:]) <= 1e-9))
 
-    def test_auto_k_and_trust_are_recorded_and_zero_trust_is_repulsion_alone(self):
+    def test_always_on_guidance_records_k_att_and_stays_active_at_high_d(self):
+        """Passing non-constant fitness keeps guidance active even when N0 < D (#17)."""
         stats = {}
         self._run(weight=1.0, stats=stats)
-        self.assertIn(stats["k_att"], (8, 32, 96))
-        self.assertGreater(stats["field_trust"], 0.5)
-        noise = np.random.default_rng(2).random(96)
-        stats_noise = {}
-        self._run(weight=1.0, values=noise, stats=stats_noise)
-        self.assertLess(stats_noise["field_trust"], 0.3)
+        self.assertEqual(stats["k_att"], 96)
+        self.assertEqual(stats["field_trust"], 1.0)
+        # High-D small-sample (M=40 < D=64): guidance must not silently shut off.
+        rng = np.random.default_rng(19)
+        anc = rng.random((40, 64))
+        bounds = np.column_stack([np.zeros(64), np.ones(64)])
+        fit = np.sum((anc - 0.5) ** 2, axis=1)
+        st_hi = {}
+        out_guided = ess.esa(anc, bounds, fitness=fit, n=20, seed=0, stats=st_hi)
+        out_plain = ess.esa(anc, bounds, n=20, seed=0)
+        self.assertGreater(st_hi.get("guide_s", 0.0), 0.0)
+        self.assertFalse(np.allclose(out_guided, out_plain))
+
+    def test_static_anchor_field_k_duplication_invariance_and_exact_decomposition(self):
+        """Field 1 amortizes K coincident anchors to 1x and matches full repulsion when c=1 (#18)."""
+        rng = np.random.default_rng(42)
+        d = 8
+        p1 = np.full((1, d), 0.2)
+        p2 = np.full((1, d), 0.75)
+        active = rng.random((10, d))
+        radius = 1.0
+
+        f_single = ess_core._StaticAnchorField(np.vstack([p1, p2]), p=1.0)
+        f_dup = ess_core._StaticAnchorField(
+            np.vstack([np.repeat(p1, 10, axis=0), p2]), p=1.0
+        )
+        rep1 = f_single.repulsion(
+            active, f_single.distances(active), radius, ess_core.gaussian_force, rng
+        )
+        rep2 = f_dup.repulsion(
+            active, f_dup.distances(active), radius, ess_core.gaussian_force, rng
+        )
+        np.testing.assert_allclose(rep1, rep2, atol=1e-12)
+
+        # Exact decomposition when c_j = 1: F_anc + F_cand == F_full.
+        anchors = rng.random((16, d))
+        sf = ess_core._StaticAnchorField(anchors, p=1.0)
+        sf.log_c[:] = 0.0
+        f_anc = sf.repulsion(
+            active, sf.distances(active), radius, ess_core.gaussian_force, rng
+        )
+        _, f_cand = ess_core._cand_forces_exact(
+            active, radius, ess_core.gaussian_force, 1.0, rng
+        )
+        all_pts = np.vstack([anchors, active])
+        d_all = ess_core._torann_native.pairwise_lp(active, all_pts, p=1.0, rooted=True)
+        ids_all = np.tile(np.arange(all_pts.shape[0], dtype=np.int64), (active.shape[0], 1))
+        for i in range(active.shape[0]):
+            d_all[i, anchors.shape[0] + i] = np.inf
+            ids_all[i, anchors.shape[0] + i] = -1
+        f_full = ess_core._compute_forces(
+            active, all_pts, ids_all, d_all, radius, ess_core.gaussian_force, rng
+        )
+        np.testing.assert_allclose(f_anc + f_cand, f_full, atol=1e-12)
+
+    def test_static_field_multi_batch_and_large_candidate_nn_path(self):
+        """Static-field path supports multi-batch and candidate-only ToroidalNN (n > 128)."""
+        rng = np.random.default_rng(5)
+        anchors = rng.random((30, 4))
+        bounds = np.column_stack([np.zeros(4), np.ones(4)])
+        fit = np.sum((anchors - 0.5) ** 2, axis=1)
+        out_mb = ess.esa(anchors, bounds, fitness=fit, n=24, batch_size=12, seed=0)
+        self.assertEqual(out_mb.shape, (24, 4))
+        self.assertTrue(np.all((out_mb >= 0.0) & (out_mb <= 1.0)))
+
+        # Candidate-only ToroidalNN path (n=140 > _CAND_EXACT_MAX=128)
+        st = {}
+        out_big = ess.esa(anchors, bounds, fitness=fit, n=140, epochs=5, seed=0, stats=st)
+        self.assertEqual(out_big.shape, (140, 4))
+        self.assertGreater(st["update_s"], 0.0)
+
+    def test_static_field_edge_branches_and_custom_index_fallback(self):
+        """Cover exact-hit fitness, coincident repulsion tie-break, and custom-index fallback."""
+        rng = np.random.default_rng(13)
+        anchors = rng.random((12, 3))
+        fit = np.linspace(0.0, 1.0, 12)
+        sf = ess_core._StaticAnchorField(anchors, p=1.0, fit_norm=fit)
+
+        # Exact anchor hit in fitness_at_distances and fitness_guide_from_distances
+        d_hit = sf.distances(anchors[:2])
+        est_hit = sf.fitness_at_distances(d_hit)
+        np.testing.assert_allclose(est_hit, fit[:2], atol=1e-12)
+        est_g, grad_g = sf.fitness_guide_from_distances(anchors[:2], d_hit)
+        np.testing.assert_allclose(est_g, fit[:2], atol=1e-12)
+        np.testing.assert_array_equal(grad_g, np.zeros_like(grad_g))
+
+        # Coincident tie-break in Field 1 repulsion and _cand_forces_exact
+        rep_hit = sf.repulsion(anchors[:2], d_hit, 0.5, ess_core.gaussian_force, rng)
+        self.assertTrue(np.all(np.isfinite(rep_hit)))
+        dup_act = np.vstack([anchors[0], anchors[0], anchors[1]])
+        near_c, f_c = ess_core._cand_forces_exact(
+            dup_act, 0.5, ess_core.gaussian_force, 1.0, rng
+        )
+        self.assertEqual(near_c[0], 0.0)
+        self.assertTrue(np.all(np.isfinite(f_c)))
+
+        # Custom ToroidalNN fallback path (both pure and guided)
+        bounds = np.column_stack([np.zeros(3), np.ones(3)])
+        idx1 = ess.ToroidalNN(seed=0, p=1.0)
+        out1 = ess.esa(anchors, bounds, fitness=fit, n=10, index=idx1, seed=0)
+        self.assertEqual(out1.shape, (10, 3))
+        idx2 = ess.ToroidalNN(seed=0, p=1.0)
+        out2 = ess.esa(anchors, bounds, n=10, index=idx2, seed=0)
+        self.assertEqual(out2.shape, (10, 3))
 
     def test_worst_point_replacement_parameter_w(self):
         stats_zero = {}

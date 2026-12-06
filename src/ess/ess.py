@@ -865,6 +865,676 @@ def _apply_guide(forces: np.ndarray, guide: np.ndarray, weight: float) -> None:
     forces[rows] -= min(float(weight), 1.0) * up[:, None] * unit
 
 
+# --- Composed Static Anchor Fields -------------------------------------------
+
+#: Maximum static anchor count for the dense static-field path in guided mode
+#: (where IDW already pays O(n M D), so sharing one pairwise_lp pass wins up to
+#: large M) and in pure-repulsion mode (above which ToroidalNN wins).
+_STATIC_FIELD_GUIDED_MAX = 2048
+_STATIC_FIELD_PURE_MAX = 256
+
+#: Candidate count at or below which exact pairwise_lp(active, active) beats
+#: fitting and updating a candidate-only ToroidalNN index.
+_CAND_EXACT_MAX = 128
+
+#: Element budget per chunk when evaluating distances from large query pools
+#: (e.g. _smart_init_static) to static anchors.
+_STATIC_DIST_BLOCK = 262_144
+
+#: Minimum (rows * cols * dim) work for routing dense all-pairs direction sums
+#: (Field 1, Field 2, exact candidate repulsion) to torann.native.weighted_directions.
+#: Lower than _KERNEL_MIN_WORK (calibrated for k=5 k-NN) because dense matrices
+#: avoid large 3D (rows, cols, dim) NumPy temporaries already around 16k elements.
+_DENSE_KERNEL_MIN_WORK = 16_000
+
+
+class _StaticAnchorField:
+    r"""Immutable anchor repulsion field (Field 1) and IDW fitness terrain (Field 2).
+
+    Static anchors never move during a call to `esa`, so keeping them out of
+    `ToroidalNN` avoids index setup/promote/demote overhead and lets a single
+    `torann.native.pairwise_lp(active, anchors)` pass supply:
+
+    1. Exact anchor clearance $\min_j d_p(x_i, a_j)$.
+    2. **Field 1 (static anchor repulsion):** ESS's exact `metric_fn` amortized
+       by static cluster-multiplicity weights $c_j = 1 / m_j$ (Gaussian kernel
+       with $\sigma = 0.5$ at anchor $R_1$), preventing clustered anchors from
+       over-repelling candidates while preserving isolated-anchor repulsion and
+       exact $K$-duplication invariance.
+    3. **Field 2 (static fitness terrain):** Plain always-on `InverseDistance`
+       ($w_j = d_p(x, a_j)^{-q}$, $q = 2$, no $c_j$) on the original measured
+       anchors (`fit_norm`).
+    """
+
+    def __init__(
+        self,
+        anchors: np.ndarray,
+        *,
+        p: float = 1.0,
+        fit_norm: np.ndarray | None = None,
+        power: float = 2.0,
+    ) -> None:
+        self.anchors = np.ascontiguousarray(anchors, dtype=np.float64)
+        self.p = float(p)
+        self.power = float(power)
+        self.fit_norm = (
+            None if fit_norm is None else np.ascontiguousarray(fit_norm, dtype=np.float64)
+        )
+        self.n_fit = 0 if self.fit_norm is None else int(self.fit_norm.shape[0])
+        m, dim = self.anchors.shape
+        self.k_att = self.n_fit
+        self.all_ids = np.arange(m, dtype=np.int64)
+        self.fit_ids = np.arange(self.n_fit, dtype=np.int64)
+        if m <= 1:
+            self.log_c = np.zeros(m, dtype=np.float64)
+        else:
+            r1_anc = geometry.radius_for_count(dim, m, target=1, p=self.p)
+            d_aa = _torann_native.pairwise_lp(
+                self.anchors, self.anchors, p=self.p, rooted=True
+            )
+            u = d_aa / max(r1_anc, 1e-12)
+            phi = np.maximum(0.0, 1.0 - np.minimum(u, 1.0) ** 2)
+            mult = np.maximum(np.sum(phi, axis=1), 1.0)
+            self.log_c = -np.log(mult)
+
+    def distances(self, queries: np.ndarray) -> np.ndarray:
+        """Exact toroidal L^p distances from `queries` to all static anchors."""
+        q = np.ascontiguousarray(queries, dtype=np.float64)
+        return _torann_native.pairwise_lp(q, self.anchors, p=self.p, rooted=True)
+
+    def repulsion(
+        self,
+        active: np.ndarray,
+        d_anc: np.ndarray,
+        radius: float,
+        metric_fn: collections.abc.Callable,
+        rng: np.random.Generator,
+        *,
+        cutoff: float | None = None,
+        **metric_kwargs,
+    ) -> np.ndarray:
+        """Field 1: true anchor repulsion under `metric_fn`, amortized by `c_j`."""
+        n_act, m = d_anc.shape
+        dim = active.shape[1]
+        if n_act == 0 or m == 0:
+            return np.zeros_like(active)
+
+        valid = np.ones_like(d_anc, dtype=bool) if cutoff is None else (d_anc <= cutoff)
+        if not np.any(valid):
+            return np.zeros_like(active)
+
+        d_hat = np.where(valid, d_anc, 1.0) / radius
+        log_mag = np.where(
+            valid, metric_fn(d_hat, **metric_kwargs) + self.log_c[None, :], -np.inf
+        )
+        m_i = np.max(log_mag, axis=1, keepdims=True)
+        m_i = np.where(np.isneginf(m_i), 0.0, m_i)
+        weights = np.where(valid, np.exp(log_mag - m_i), 0.0)
+
+        stacked = valid & (np.where(valid, d_anc, np.inf) < 1e-9)
+        use_native = (not np.any(stacked)) and (
+            d_anc.size * dim >= _DENSE_KERNEL_MIN_WORK
+        )
+        if use_native:
+            ids = np.tile(self.all_ids, (n_act, 1))
+            net = _torann_native.weighted_directions(
+                self.anchors,
+                np.ascontiguousarray(active, dtype=np.float64),
+                ids,
+                np.ascontiguousarray(weights, dtype=np.float64),
+            )
+        else:
+            net = np.empty_like(active)
+            for lo, hi in _row_blocks(n_act, m, dim):
+                disp = active[lo:hi, None, :] - self.anchors[None, :, :]
+                disp -= np.round(disp)
+                blk_stacked = stacked[lo:hi]
+                if np.any(blk_stacked):
+                    noise = rng.standard_normal(size=disp.shape)
+                    noise /= np.abs(noise).sum(axis=2, keepdims=True) + 1e-9
+                    disp = np.where(blk_stacked[..., None], noise, disp)
+                grad = np.sign(disp)
+                norms = np.abs(grad).sum(axis=2, keepdims=True)
+                directions = grad / np.maximum(norms, 1e-9)
+                net[lo:hi] = np.sum(directions * weights[lo:hi, :, None], axis=1)
+
+        force_cap = 1000.0
+        return np.exp(np.minimum(m_i, np.log(force_cap))) * net
+
+    def fitness_at_distances(self, d_anc: np.ndarray) -> np.ndarray:
+        """Field 2 elevation reusing `d_anc` (plain IDW on measured anchors)."""
+        assert self.fit_norm is not None
+        d_fit = d_anc[:, : self.n_fit]
+        exact = d_fit <= 0.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            w = np.where(exact, 0.0, d_fit ** (-self.power))
+        total = w.sum(axis=1)
+        est = np.full(d_fit.shape[0], float(self.fit_norm.mean()), dtype=np.float64)
+        ok = total > 0.0
+        if ok.any():
+            est[ok] = (w[ok] @ self.fit_norm) / total[ok]
+        hit = exact.any(axis=1)
+        if hit.any():
+            he = exact[hit].astype(np.float64)
+            est[hit] = (he @ self.fit_norm) / he.sum(axis=1)
+        return est
+
+    def fitness_guide_from_distances(
+        self, active: np.ndarray, d_anc: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Field 2 elevation and uphill slope vector reusing `d_anc`."""
+        assert self.fit_norm is not None
+        d_fit = d_anc[:, : self.n_fit]
+        n_act, dim = active.shape
+        exact = d_fit <= 0.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            w = np.where(exact, 0.0, d_fit ** (-self.power))
+        total = w.sum(axis=1)
+        est = np.full(n_act, float(self.fit_norm.mean()), dtype=np.float64)
+        ok = total > 0.0
+        if ok.any():
+            est[ok] = (w[ok] @ self.fit_norm) / total[ok]
+        hit = exact.any(axis=1)
+        if hit.any():
+            he = exact[hit].astype(np.float64)
+            est[hit] = (he @ self.fit_norm) / he.sum(axis=1)
+
+        out = np.zeros((n_act, dim), dtype=np.float64)
+        rows = np.flatnonzero(ok & ~hit)
+        if rows.size == 0:
+            return est, out
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            coef = np.where(
+                w[rows] > 0.0,
+                (w[rows] / total[rows, None])
+                * (self.fit_norm[None, :] - est[rows, None])
+                / d_fit[rows],
+                0.0,
+            )
+        fit_anchors = self.anchors[: self.n_fit]
+        if rows.size * self.n_fit * dim >= _DENSE_KERNEL_MIN_WORK:
+            b_ids = np.tile(self.fit_ids, (rows.size, 1))
+            weights = np.ascontiguousarray(-self.power * coef, dtype=np.float64)
+            out[rows] = _torann_native.weighted_directions(
+                fit_anchors,
+                np.ascontiguousarray(active[rows], dtype=np.float64),
+                b_ids,
+                weights,
+            )
+        else:
+            for lo, hi in _row_blocks(rows.size, self.n_fit, dim):
+                r = rows[lo:hi]
+                disp = active[r, None, :] - fit_anchors[None, :, :]
+                disp -= np.round(disp)
+                grad = np.sign(disp)
+                norms = np.abs(grad).sum(axis=2, keepdims=True)
+                directions = grad / np.maximum(norms, 1e-9)
+                out[r] = -self.power * np.sum(
+                    directions * coef[lo:hi, :, None], axis=1
+                )
+        return est, out
+
+    def at(self, queries: np.ndarray) -> np.ndarray:
+        """Chunked Field 2 elevation at arbitrary query points."""
+        assert self.fit_norm is not None
+        q = np.mod(np.asarray(queries, dtype=np.float64), 1.0)
+        n_q = q.shape[0]
+        if n_q == 0:
+            return np.zeros(0, dtype=np.float64)
+        step = max(1, _STATIC_DIST_BLOCK // max(1, self.n_fit))
+        out = np.empty(n_q, dtype=np.float64)
+        fit_anchors = self.anchors[: self.n_fit]
+        for lo in range(0, n_q, step):
+            hi = min(lo + step, n_q)
+            d_blk = _torann_native.pairwise_lp(
+                np.ascontiguousarray(q[lo:hi]), fit_anchors, p=self.p, rooted=True
+            )
+            out[lo:hi] = self.fitness_at_distances(d_blk)
+        return out
+
+
+def _smart_init_static(
+    static_field: _StaticAnchorField,
+    n_new: int,
+    dim: int,
+    rng: np.random.Generator,
+    init_sampler: samplers.Sampler,
+    pool: int = 15,
+    fitness_weight: float = 0.0,
+    existing: np.ndarray | None = None,
+) -> np.ndarray:
+    """Best-candidate placement against `_StaticAnchorField` (no ToroidalNN)."""
+    candidates = init_sampler.sample(n_new * pool, dim, rng).astype(np.float64)
+    n_cand = candidates.shape[0]
+    m_anc = static_field.anchors.shape[0]
+    step = max(1, _STATIC_DIST_BLOCK // max(1, m_anc))
+
+    novelty_flat = np.empty(n_cand, dtype=np.float64)
+    use_fit = static_field.fit_norm is not None and fitness_weight != 0.0
+    f_hat_flat = np.empty(n_cand, dtype=np.float64) if use_fit else None
+
+    for lo in range(0, n_cand, step):
+        hi = min(lo + step, n_cand)
+        d_blk = static_field.distances(candidates[lo:hi])
+        novelty_flat[lo:hi] = d_blk.min(axis=1)
+        if f_hat_flat is not None:
+            f_hat_flat[lo:hi] = static_field.fitness_at_distances(d_blk)
+
+    if existing is not None and existing.shape[0] > 0:
+        ex_step = max(1, _STATIC_DIST_BLOCK // max(1, existing.shape[0]))
+        ex_c = np.ascontiguousarray(existing, dtype=np.float64)
+        for lo in range(0, n_cand, ex_step):
+            hi = min(lo + ex_step, n_cand)
+            d_ex = _torann_native.pairwise_lp(
+                np.ascontiguousarray(candidates[lo:hi]),
+                ex_c,
+                p=static_field.p,
+                rooted=True,
+            )
+            np.minimum(novelty_flat[lo:hi], d_ex.min(axis=1), out=novelty_flat[lo:hi])
+
+    novelty = novelty_flat.reshape(n_new, pool)
+    f_hat = None if f_hat_flat is None else f_hat_flat.reshape(n_new, pool)
+    slots = candidates.reshape(n_new, pool, dim)
+
+    best = np.empty(n_new, dtype=np.intp)
+    for i in range(n_new):
+        if f_hat is None:
+            best[i] = novelty[i].argmax()
+        else:
+            best[i] = (_zscore(novelty[i]) - fitness_weight * _zscore(f_hat[i])).argmax()
+        if pool == 1 or i + 1 == n_new:
+            continue
+        gap = np.abs(slots[i + 1 :] - slots[i, best[i]])
+        np.minimum(gap, 1.0 - gap, out=gap)
+        taken = geometry.lp_norm(gap, static_field.p, axis=2)
+        np.minimum(novelty[i + 1 :], taken, out=novelty[i + 1 :])
+
+    picked = slots[np.arange(n_new), best]
+    jitter = rng.uniform(-1e-3, 1e-3, size=picked.shape)
+    return np.mod(picked + jitter, 1.0)
+
+
+def _cand_forces_exact(
+    active: np.ndarray,
+    radius: float,
+    metric_fn: collections.abc.Callable,
+    p: float,
+    rng: np.random.Generator,
+    **metric_kwargs,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact candidate-candidate repulsion and nearest-candidate distance."""
+    n_act, dim = active.shape
+    if n_act <= 1:
+        return np.full(n_act, np.inf, dtype=np.float64), np.zeros_like(active)
+
+    act_c = np.ascontiguousarray(active, dtype=np.float64)
+    d_cc = _torann_native.pairwise_lp(act_c, act_c, p=p, rooted=True)
+    np.fill_diagonal(d_cc, np.inf)
+    near_cand = d_cc.min(axis=1)
+
+    valid = np.isfinite(d_cc)
+    d_hat = np.where(valid, d_cc, 1.0) / radius
+    log_mag = np.where(valid, metric_fn(d_hat, **metric_kwargs), -np.inf)
+    m_i = np.max(log_mag, axis=1, keepdims=True)
+    m_i = np.where(np.isneginf(m_i), 0.0, m_i)
+    weights = np.where(valid, np.exp(log_mag - m_i), 0.0)
+
+    stacked = valid & (np.where(valid, d_cc, np.inf) < 1e-9)
+    use_native = (not np.any(stacked)) and (
+        d_cc.size * dim >= _DENSE_KERNEL_MIN_WORK
+    )
+    if use_native:
+        ids = np.tile(np.arange(n_act, dtype=np.int64), (n_act, 1))
+        net = _torann_native.weighted_directions(
+            act_c, act_c, ids, np.ascontiguousarray(weights, dtype=np.float64)
+        )
+    else:
+        net = np.empty_like(active)
+        for lo, hi in _row_blocks(n_act, n_act, dim):
+            disp = act_c[lo:hi, None, :] - act_c[None, :, :]
+            disp -= np.round(disp)
+            blk_stacked = stacked[lo:hi]
+            if np.any(blk_stacked):
+                noise = rng.standard_normal(size=disp.shape)
+                noise /= np.abs(noise).sum(axis=2, keepdims=True) + 1e-9
+                disp = np.where(blk_stacked[..., None], noise, disp)
+            grad = np.sign(disp)
+            norms = np.abs(grad).sum(axis=2, keepdims=True)
+            directions = grad / np.maximum(norms, 1e-9)
+            net[lo:hi] = np.sum(directions * weights[lo:hi, :, None], axis=1)
+
+    force_cap = 1000.0
+    return near_cand, np.exp(np.minimum(m_i, np.log(force_cap))) * net
+
+
+def _esa_static(
+    all_data: np.ndarray,
+    n_static: int,
+    n: int,
+    dim: int,
+    *,
+    epochs: int,
+    C: float,
+    w: float,
+    batch_size: int,
+    k: int,
+    radius: float,
+    search_mode: geometry.ResolvedMode,
+    patience: int,
+    metric_fn: collections.abc.Callable,
+    rng: np.random.Generator,
+    init_sampler: samplers.Sampler,
+    init_pool: int,
+    p: float,
+    fit_norm: np.ndarray | None,
+    fitness_weight: float,
+    stats: dict | None,
+    **metric_kwargs,
+) -> np.ndarray:
+    """Composed static-anchor-field + active-candidate-repulsion ESA loop."""
+    timers: dict | None = {"update_s": 0.0} if stats is not None else None
+    radius_hint = radius if search_mode == "radius" else None
+    cursor = n_static
+
+    started = time.perf_counter()
+    static_field = _StaticAnchorField(
+        all_data[:n_static], p=p, fit_norm=fit_norm, power=2.0
+    )
+    if fit_norm is not None and stats is not None:
+        stats["k_att"] = int(static_field.k_att)
+        stats["field_trust"] = 1.0
+    _accumulate(timers, "setup_s", started)
+
+    num_batches = math.ceil(n / batch_size)
+    place_w = (
+        min(float(fitness_weight), PLACEMENT_WEIGHT_CAP)
+        if fitness_weight > 0.0
+        else 0.0
+    )
+    space_weight = float(fitness_weight)
+    use_guide = fit_norm is not None and space_weight > 0.0
+
+    for batch_idx in range(num_batches):
+        current_n = min(batch_size, n_static + n - cursor)
+        if current_n <= 0:
+            break
+        if batch_idx > 0:
+            started = time.perf_counter()
+            static_field = _StaticAnchorField(
+                all_data[:cursor], p=p, fit_norm=fit_norm, power=2.0
+            )
+            _accumulate(timers, "setup_s", started)
+
+        started = time.perf_counter()
+        rounds = PLACEMENT_ROUND
+        init = np.empty((current_n, dim), dtype=np.float64)
+        for lo in range(0, current_n, rounds):
+            hi = min(lo + rounds, current_n)
+            init[lo:hi] = _smart_init_static(
+                static_field,
+                hi - lo,
+                dim,
+                rng,
+                init_sampler,
+                pool=init_pool,
+                fitness_weight=place_w,
+                existing=init[:lo] if lo > 0 else None,
+            )
+        all_data[cursor : cursor + current_n] = init
+        active = all_data[cursor : cursor + current_n]
+
+        use_cand_nn = current_n > _CAND_EXACT_MAX
+        cand_index: ToroidalNN | None = None
+        cand_k = min(k, max(1, current_n - 1))
+        if use_cand_nn:
+            cand_index = ToroidalNN(seed=int(rng.integers(2**31)), p=p)
+            cand_index.fit(
+                np.empty((0, dim)), active, k=cand_k, radius=radius_hint
+            )
+        _accumulate(timers, "setup_s", started)
+
+        att_step = ATT_IMPROVE
+        if fit_norm is not None:
+            started = time.perf_counter()
+            est = static_field.at(active)
+            _accumulate(timers, "guide_s", started)
+            best_fit = float(est.mean())
+            if current_n > 1:
+                att_step = ATT_IMPROVE * min(
+                    1.0, max(0.01, float(est.std()) / _RANK_STD)
+                )
+        else:
+            best_fit = 0.0
+        fit_start = best_fit
+        guide_vec = None
+        both_streak = 0
+        ema = None
+        best_gap = 0.0
+        gap_streak = 0
+        epochs_used = 0
+
+        for epochs_used in range(1, epochs + 1):
+            started = time.perf_counter()
+            d_anc = static_field.distances(active)
+            near_anc = d_anc.min(axis=1)
+
+            if use_cand_nn and cand_index is not None:
+                if search_mode == "radius":
+                    csr = cand_index.query_radius_csr(radius)
+                    counts = np.diff(csr.indptr)
+                    near_cand = np.full(current_n, radius, dtype=np.float64)
+                    non_empty = counts > 0
+                    if np.any(non_empty):
+                        near_cand[non_empty] = csr.distances[
+                            csr.indptr[:-1][non_empty]
+                        ]
+                    _accumulate(timers, "query_s", started)
+                    started_f = time.perf_counter()
+                    f_cand = _compute_forces_csr(
+                        active, active, csr, radius, metric_fn, rng, **metric_kwargs
+                    )
+                else:
+                    ids, dists = cand_index.query(k=cand_k)
+                    near_cand = dists.min(axis=1)
+                    near_cand[~np.isfinite(near_cand)] = radius
+                    _accumulate(timers, "query_s", started)
+                    started_f = time.perf_counter()
+                    f_cand = _compute_forces(
+                        active, active, ids, dists, radius, metric_fn, rng,
+                        **metric_kwargs,
+                    )
+            else:
+                _accumulate(timers, "query_s", started)
+                started_f = time.perf_counter()
+                near_cand, f_cand = _cand_forces_exact(
+                    active, radius, metric_fn, p, rng, **metric_kwargs
+                )
+
+            near = np.minimum(near_anc, near_cand)
+            if radius_hint is not None:
+                isolated = near > radius
+                near = np.where(isolated, radius, near)
+            else:
+                isolated = ~np.isfinite(near)
+                near = np.where(isolated, radius, near)
+            gap = float(np.quantile(near, GAP_QUANTILE))
+            progress = (not np.all(isolated)) and (
+                gap > best_gap * (1.0 + GAP_IMPROVE)
+            )
+            if progress:
+                best_gap = gap
+                gap_streak = 0
+            else:
+                gap_streak += 1
+
+            f_anc = static_field.repulsion(
+                active,
+                d_anc,
+                radius,
+                metric_fn,
+                rng,
+                cutoff=radius_hint,
+                **metric_kwargs,
+            )
+            _accumulate(timers, "force_s", started_f)
+
+            if use_guide and (
+                guide_vec is None or epochs_used % ATT_EVERY == 0
+            ):
+                started_g = time.perf_counter()
+                est, guide_vec = static_field.fitness_guide_from_distances(
+                    active, d_anc
+                )
+                guide_vec *= radius
+                _accumulate(timers, "guide_s", started_g)
+                fit_now = float(est.mean())
+                if fit_now < best_fit - att_step:
+                    best_fit = fit_now
+                    progress = True
+            both_streak = 0 if progress else both_streak + 1
+
+            started_s = time.perf_counter()
+            forces = f_anc + f_cand
+            f_max = float(np.max(np.abs(forces).sum(axis=1)))
+            f_norm = geometry.lp_norm(forces, p, axis=1)[:, None]
+            unit_step = np.where(
+                f_norm > 1e-12, forces / np.maximum(f_norm, 1e-12), 0.0
+            )
+            if use_guide and guide_vec is not None:
+                _apply_guide(unit_step, guide_vec, space_weight)
+
+            step = unit_step * (near / (epochs_used + C))[:, None]
+            active += step
+            np.mod(active, 1.0, out=active)
+            _accumulate(timers, "step_s", started_s)
+
+            if use_cand_nn and cand_index is not None:
+                started_u = time.perf_counter()
+                cand_index.update(active)
+                _accumulate(timers, "update_s", started_u)
+
+            ema = f_max if ema is None else 0.5 * ema + 0.5 * f_max
+            settled = both_streak if use_guide else gap_streak
+            if f_max <= 1e-12 or settled >= patience:
+                break
+
+        replaced = 0
+        if w > 0.0 and current_n > 1:
+            started = time.perf_counter()
+            d_anc = static_field.distances(active)
+            if use_cand_nn and cand_index is not None:
+                _, d_cnear = cand_index.query(k=1)
+                own_c = np.asarray(d_cnear, dtype=np.float64).reshape(
+                    current_n, -1
+                )[:, 0]
+                own_c[~np.isfinite(own_c)] = np.inf
+            else:
+                d_cc = _torann_native.pairwise_lp(
+                    np.ascontiguousarray(active),
+                    np.ascontiguousarray(active),
+                    p=p,
+                    rooted=True,
+                )
+                np.fill_diagonal(d_cc, np.inf)
+                own_c = d_cc.min(axis=1)
+            own = np.minimum(d_anc.min(axis=1), own_c)
+            guided = fit_norm is not None and place_w > 0.0
+            own_fit = static_field.fitness_at_distances(d_anc) if guided else None
+            rank_by = (
+                own
+                if own_fit is None
+                else _zscore(own) - place_w * _zscore(own_fit)
+            )
+            order = np.argsort(rank_by)[: math.ceil(w * current_n)]
+            for lo in range(0, order.size, PLACEMENT_ROUND):
+                rows = order[lo : lo + PLACEMENT_ROUND]
+                offer = _smart_init_static(
+                    static_field,
+                    rows.size,
+                    dim,
+                    rng,
+                    init_sampler,
+                    pool=init_pool,
+                    fitness_weight=place_w if guided else 0.0,
+                    existing=active,
+                )
+                d_oa = static_field.distances(offer)
+                d_oc = _torann_native.pairwise_lp(
+                    np.ascontiguousarray(offer),
+                    np.ascontiguousarray(active),
+                    p=p,
+                    rooted=True,
+                )
+                gain = np.minimum(d_oa.min(axis=1), d_oc.min(axis=1))
+                offer_fit = None
+                mu_g = sd_g = 0.0
+                fit_term = np.zeros(2 * rows.size)
+                if own_fit is not None:
+                    offer_fit = static_field.fitness_at_distances(d_oa)
+                    gaps = np.concatenate((own[rows], gain))
+                    mu_g, sd_g = float(gaps.mean()), float(gaps.std())
+                    fit_term = -place_w * _zscore(
+                        np.concatenate((own_fit[rows], offer_fit))
+                    )
+                best_first = np.argsort(
+                    -gain
+                    if offer_fit is None
+                    else -(_zscore(gain) + fit_term[rows.size :])
+                )
+                taken = np.empty((0, dim), dtype=np.float64)
+                for at, (row, j) in enumerate(zip(rows, best_first)):
+                    row_i = int(row)
+                    own_row = float(own[row_i])
+                    clear = float(gain[j])
+                    if taken.shape[0]:
+                        sep = np.abs(taken - offer[j])
+                        np.minimum(sep, 1.0 - sep, out=sep)
+                        clear = min(
+                            clear, float(geometry.lp_norm(sep, p, axis=1).min())
+                        )
+                    if offer_fit is None:
+                        better = clear > own_row
+                    else:
+                        scale = sd_g if sd_g > 0.0 else 1.0
+                        better = (clear - mu_g) / scale + fit_term[
+                            rows.size + j
+                        ] > (own_row - mu_g) / scale + fit_term[at]
+                    if better:
+                        active[row_i] = offer[j]
+                        own[row_i] = clear
+                        if own_fit is not None and offer_fit is not None:
+                            own_fit[row_i] = offer_fit[j]
+                        taken = np.concatenate((taken, offer[j][None]))
+                        replaced += 1
+                if replaced and use_cand_nn and cand_index is not None:
+                    cand_index.update(active)
+            _accumulate(timers, "replace_s", started)
+
+        if stats is not None:
+            stats.setdefault("batch_epochs", []).append(epochs_used)
+            stats.setdefault("batch_replaced", []).append(replaced)
+            if fit_norm is not None:
+                started = time.perf_counter()
+                stats.setdefault("batch_att_gain", []).append(
+                    fit_start - float(static_field.at(active).mean())
+                )
+                _accumulate(timers, "guide_s", started)
+            stats.setdefault("batch_force_ema", []).append(
+                float(ema) if ema is not None else 0.0
+            )
+        cursor += current_n
+
+    if stats is not None:
+        stats["radius"] = radius
+        stats["search_mode"] = search_mode
+        stats["epochs_total"] = int(np.sum(stats.get("batch_epochs", [0])))
+        stats.update(timers or {})
+
+    return all_data[n_static:cursor]
+
+
 # --- Core Logic --------------------------------------------------------------
 def _esa(
     samples01: np.ndarray,
@@ -888,6 +1558,7 @@ def _esa(
     fit_norm: np.ndarray | None = None,
     fitness_weight: float = 1.0,
     stats: dict | None = None,
+    use_static_field: bool = False,
     **metric_kwargs,
 ) -> np.ndarray:
     r"""Executes the ESA optimization loop on the unit torus.
@@ -950,6 +1621,30 @@ def _esa(
     n_static = samples01.shape[0]
     all_data = np.empty((n_static + n, dim))
     all_data[:n_static] = np.mod(samples01, 1.0)
+    if use_static_field and n_static > 0:
+        return _esa_static(
+            all_data,
+            n_static,
+            n,
+            dim,
+            epochs=epochs,
+            C=C,
+            w=w,
+            batch_size=batch_size,
+            k=k,
+            radius=radius,
+            search_mode=search_mode,
+            patience=patience,
+            metric_fn=metric_fn,
+            rng=rng,
+            init_sampler=init_sampler,
+            init_pool=init_pool,
+            p=p,
+            fit_norm=fit_norm,
+            fitness_weight=fitness_weight,
+            stats=stats,
+            **metric_kwargs,
+        )
     cursor = n_static
 
     radius_hint = radius if search_mode == "radius" else None
@@ -1021,7 +1716,7 @@ def _esa(
         all_data[cursor : cursor + current_n] = init
         active = all_data[cursor : cursor + current_n]  # view into the buffer
 
-        space_weight = float(fitness_weight) * trust
+        space_weight = float(fitness_weight)
         use_guide = (field is not None and fit_norm is not None
                      and space_weight > 0.0)
         att_step = ATT_IMPROVE
@@ -1274,12 +1969,14 @@ def esa(
       and travel-cap parameters.
     * When `fitness` is provided (**lower = closer to the ground = better**),
       the space itself acts as a terrain (`attraction.InverseDistance`) built
-      once from the measured anchors via `attraction.choose_k` (automatic
-      neighbourhood size $k$ and leave-one-out `trust` in $[0, 1]$). During
-      relaxation, uphill motion along the terrain slope (climbing towards
-      higher fitness/cost) is damped by $\min(\text{fitness\_weight} \cdot \text{trust}, 1)$,
-      while downhill motion towards the ground is unbraked, without injecting
-      point-source attraction forces that could collapse the design.
+      once from the measured anchors. During relaxation, uphill motion along
+      the terrain slope (climbing towards higher fitness/cost) is damped by
+      $\min(\text{fitness\_weight}, 1)$ whenever `fitness` is passed and
+      non-constant (always active; omit `fitness` for pure exploration), while
+      downhill motion towards the ground is unbraked. Static anchors within
+      the dense crossover are evaluated via a composed static anchor repulsion
+      field (amortized for clustered anchors) and IDW fitness terrain rather
+      than entering `ToroidalNN`.
     * After convergence, the lowest-scoring fraction `w` (default 5%) of the
       batch is offered a best-candidate re-placement (`_smart_init`), taken
       only when it improves the point's clearance (or composite score).
@@ -1305,9 +2002,9 @@ def esa(
             offered a post-relaxation best-candidate re-placement. Default
             ``0.05`` (5%); ``0.0`` disables it.
         fitness_weight (float): Terrain uphill damping and placement weight when
-            `fitness` is given. Default ``1.0`` (scaled by the field's
-            leave-one-out `trust` during relaxation, and capped at
-            `PLACEMENT_WEIGHT_CAP` = 0.5 during placement). ``0.0`` disables
+            `fitness` is given. Default ``1.0`` (always active during relaxation
+            whenever `fitness` is non-constant, capped at ``1.0`` in relaxation
+            and `PLACEMENT_WEIGHT_CAP` = 0.5 during placement). ``0.0`` disables
             guidance and reproduces pure repulsion bit-for-bit.
         index (ToroidalNN | None): Optional pre-configured index. It is
             re-fitted; when ``None`` a default `ToroidalNN` is created.
@@ -1463,6 +2160,14 @@ def esa(
     logger.debug("Interaction radius (toroidal L^%g): %.4f",
                  exponent, final_radius)
 
+    n_static = scaled_samples.shape[0]
+    custom_index = index is not None
+    static_limit = (
+        _STATIC_FIELD_GUIDED_MAX if fit_norm is not None else _STATIC_FIELD_PURE_MAX
+    )
+    use_static_field = (
+        not custom_index and n_static > 0 and n_static <= static_limit
+    )
     if index is None:
         index = ToroidalNN(seed=int(rng.integers(2**31)), p=exponent)
 
@@ -1487,6 +2192,7 @@ def esa(
         fit_norm=fit_norm,
         fitness_weight=float(fitness_weight),
         stats=stats,
+        use_static_field=use_static_field,
         **metric_kwargs,
     )
     restored = _inv_scale(generated, min_val, max_val)
