@@ -789,8 +789,8 @@ class TestSpaceGuidedLoop(unittest.TestCase):
         """Passing non-constant fitness keeps guidance active even when N0 < D (#17)."""
         stats = {}
         self._run(weight=1.0, stats=stats)
-        # d=4 <= _LOW_D_ATT_DIM uses local k_att = min(8, n_fit) (#19).
-        self.assertEqual(stats["k_att"], 8)
+        # d=4 <= _LOW_D_ATT_DIM uses local k_att = min(2^(d+1), n_fit) = 32 (#19).
+        self.assertEqual(stats["k_att"], 32)
         self.assertEqual(stats["field_trust"], 1.0)
         # High-D small-sample (M=40 < D=64): guidance must not silently shut off
         # and uses all measured anchors (k_att = M).
@@ -916,18 +916,19 @@ class TestSpaceGuidedLoop(unittest.TestCase):
         np.testing.assert_allclose(grad_g, ref_grad, atol=1e-12)
 
         # Native kernel path (rows * k_att * dim >= _DENSE_KERNEL_MIN_WORK)
-        big_q = rng.random((600, 4))
+        big_q = rng.random((200, 4))
         anc4 = rng.random((40, 4))
         fit4 = ess_core._rank_normalise(np.sum((anc4 - 0.4) ** 2, axis=1))
         sf4 = ess_core._StaticAnchorField(anc4, p=1.0, fit_norm=fit4)
-        ref4 = attraction.InverseDistance(k=8, p=1.0).fit(anc4, fit4)
+        self.assertEqual(sf4.k_att, 32)
+        ref4 = attraction.InverseDistance(k=32, p=1.0).fit(anc4, fit4)
         est4, grad4 = sf4.fitness_guide_from_distances(big_q, sf4.distances(big_q))
         ref4_est, ref4_grad = ref4.guide(big_q)
         np.testing.assert_allclose(est4, ref4_est, atol=1e-12)
         np.testing.assert_allclose(grad4, ref4_grad, atol=1e-12)
 
-    def test_smart_init_static_two_stage_screening_and_duplication_invariance(self):
-        """_smart_init_static screens pool cleanly and is invariant to anchor duplication."""
+    def test_smart_init_static_duplication_invariance_and_native_path(self):
+        """_smart_init_static is invariant to anchor duplication and covers native intra-round spacing."""
         rng = np.random.default_rng(31)
         p1 = np.full((1, 8), 0.2)
         p2 = np.full((1, 8), 0.75)
@@ -944,6 +945,15 @@ class TestSpaceGuidedLoop(unittest.TestCase):
             sf_dup, 16, 8, np.random.default_rng(7), s, pool=15, existing=ex
         )
         np.testing.assert_allclose(out1, out2, atol=1e-12)
+
+        # High-D native intra-round pairwise_lp path (rem_slots * pool * dim >= _DENSE_KERNEL_MIN_WORK)
+        anc_hi = rng.random((10, 64))
+        sf_hi = ess_core._StaticAnchorField(anc_hi, p=1.0)
+        out_hi = ess_core._smart_init_static(
+            sf_hi, 32, 64, np.random.default_rng(9), s, pool=15
+        )
+        self.assertEqual(out_hi.shape, (32, 64))
+        self.assertTrue(np.all((out_hi >= 0.0) & (out_hi <= 1.0)))
 
     def test_worst_point_replacement_parameter_w(self):
         stats_zero = {}

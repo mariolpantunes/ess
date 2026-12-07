@@ -888,15 +888,9 @@ _STATIC_DIST_BLOCK = 262_144
 _DENSE_KERNEL_MIN_WORK = 16_000
 
 #: Low-dimensional Field 2 locality: at d <= 4, all-anchor IDW over-smooths
-#: local valleys, so restrict Field 2 to the k nearest measured anchors.
+#: local valleys, so restrict Field 2 to the 2^(d+1) nearest measured anchors
+#: (two per orthant: d=1->4, d=2->8, d=3->16, d=4->32).
 _LOW_D_ATT_DIM = 4
-_LOW_D_K_ATT = 8
-
-#: Two-stage static screening in _smart_init_static: when pool exceeds this
-#: cap, shortlist the top candidates per slot on the static fields (anchor
-#: clearance + Field 2) before computing distances to existing points and
-#: running the sequential intra-round spacing loop.
-_STATIC_SCREEN_KEEP = 6
 
 
 class _StaticAnchorField:
@@ -914,8 +908,8 @@ class _StaticAnchorField:
        exact $K$-duplication invariance.
     3. **Field 2 (static fitness terrain):** Plain always-on `InverseDistance`
        ($w_j = d_p(x, a_j)^{-q}$, $q = 2$, no $c_j$) on the original measured
-       anchors (`fit_norm`), restricted to the $k = 8$ nearest measured anchors
-       for $d \le 4$ and all measured anchors for $d > 4$.
+       anchors (`fit_norm`), restricted to the $k = \min(2^{d+1}, M)$ nearest
+       measured anchors for $d \le 4$ and all measured anchors for $d > 4$.
     """
 
     def __init__(
@@ -935,7 +929,7 @@ class _StaticAnchorField:
         self.n_fit = 0 if self.fit_norm is None else int(self.fit_norm.shape[0])
         m, dim = self.anchors.shape
         self.k_att = (
-            min(_LOW_D_K_ATT, self.n_fit)
+            min(1 << (dim + 1), self.n_fit)
             if dim <= _LOW_D_ATT_DIM
             else self.n_fit
         )
@@ -1180,58 +1174,23 @@ def _smart_init_static(
         if f_hat_flat is not None:
             f_hat_flat[lo:hi] = static_field.fitness_at_distances(d_blk)
 
-    novelty = novelty_flat.reshape(n_new, pool)
-    f_hat = None if f_hat_flat is None else f_hat_flat.reshape(n_new, pool)
-    slots = candidates.reshape(n_new, pool, dim)
-
-    # Two-stage static screening: shortlist top candidates per slot on anchor
-    # clearance (+ Field 2) before existing-point distances and intra-round spacing.
-    if pool > _STATIC_SCREEN_KEEP and (
-        n_new > 1 or (existing is not None and existing.shape[0] > 0)
-    ):
-        keep = _STATIC_SCREEN_KEEP
-        if f_hat is None:
-            screen_score = novelty
-        else:
-            mu_n = novelty.mean(axis=1, keepdims=True)
-            sd_n = novelty.std(axis=1, keepdims=True)
-            z_n = np.where(
-                sd_n > 0.0,
-                (novelty - mu_n) / np.where(sd_n > 0.0, sd_n, 1.0),
-                0.0,
-            )
-            mu_f = f_hat.mean(axis=1, keepdims=True)
-            sd_f = f_hat.std(axis=1, keepdims=True)
-            z_f = np.where(
-                sd_f > 0.0,
-                (f_hat - mu_f) / np.where(sd_f > 0.0, sd_f, 1.0),
-                0.0,
-            )
-            screen_score = z_n - fitness_weight * z_f
-        top_idx = np.argpartition(screen_score, -keep, axis=1)[:, -keep:]
-        row_idx = np.arange(n_new)[:, None]
-        slots = slots[row_idx, top_idx]
-        novelty = novelty[row_idx, top_idx]
-        if f_hat is not None:
-            f_hat = f_hat[row_idx, top_idx]
-        pool = keep
-
     if existing is not None and existing.shape[0] > 0:
-        flat_slots = np.ascontiguousarray(slots.reshape(n_new * pool, dim))
-        n_screen = flat_slots.shape[0]
         ex_step = max(1, _STATIC_DIST_BLOCK // max(1, existing.shape[0]))
         ex_c = np.ascontiguousarray(existing, dtype=np.float64)
-        nov_ex = np.empty(n_screen, dtype=np.float64)
-        for lo in range(0, n_screen, ex_step):
-            hi = min(lo + ex_step, n_screen)
+        for lo in range(0, n_cand, ex_step):
+            hi = min(lo + ex_step, n_cand)
             d_ex = _torann_native.pairwise_lp(
-                flat_slots[lo:hi],
+                np.ascontiguousarray(candidates[lo:hi]),
                 ex_c,
                 p=static_field.p,
                 rooted=True,
             )
-            nov_ex[lo:hi] = d_ex.min(axis=1)
-        np.minimum(novelty, nov_ex.reshape(n_new, pool), out=novelty)
+            np.minimum(novelty_flat[lo:hi], d_ex.min(axis=1), out=novelty_flat[lo:hi])
+
+    novelty = novelty_flat.reshape(n_new, pool)
+    f_hat = None if f_hat_flat is None else f_hat_flat.reshape(n_new, pool)
+    slots = candidates.reshape(n_new, pool, dim)
+    flat_cands = np.ascontiguousarray(candidates)
 
     best = np.empty(n_new, dtype=np.intp)
     for i in range(n_new):
@@ -1243,9 +1202,19 @@ def _smart_init_static(
             ).argmax()
         if pool == 1 or i + 1 == n_new:
             continue
-        gap = np.abs(slots[i + 1 :] - slots[i, best[i]])
-        np.minimum(gap, 1.0 - gap, out=gap)
-        taken = geometry.lp_norm(gap, static_field.p, axis=2)
+        rem_slots = n_new - 1 - i
+        if rem_slots * pool * dim >= _DENSE_KERNEL_MIN_WORK:
+            picked_pt = np.ascontiguousarray(slots[i, best[i]][None, :])
+            taken = _torann_native.pairwise_lp(
+                flat_cands[(i + 1) * pool :],
+                picked_pt,
+                p=static_field.p,
+                rooted=True,
+            ).reshape(rem_slots, pool)
+        else:
+            gap = np.abs(slots[i + 1 :] - slots[i, best[i]])
+            np.minimum(gap, 1.0 - gap, out=gap)
+            taken = geometry.lp_norm(gap, static_field.p, axis=2)
         np.minimum(novelty[i + 1 :], taken, out=novelty[i + 1 :])
 
     picked = slots[np.arange(n_new), best]

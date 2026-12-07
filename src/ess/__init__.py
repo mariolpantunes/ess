@@ -34,7 +34,7 @@ its threshold, chosen internally by size.
 Modules
 -------
 * `ess`: Core generation logic and force-field definitions.
-* `attraction`: Static inverse-distance fitness terrain (`InverseDistance`)
+* `attraction`: Standalone inverse-distance fitness terrain (`InverseDistance`)
   and buffered leave-one-out neighbourhood selection (`choose_k`).
 * `geometry`: Toroidal $L^p$ radius laws, diameter, and automatic
   neighbourhood selection (`neighbourhood_for`).

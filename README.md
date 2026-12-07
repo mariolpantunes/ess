@@ -20,7 +20,7 @@ It simulates electrostatic repulsive forces to "relax" new points into the empty
 * **Robust Early Stopping**: Convergence is detected on what the relaxation is for: the run stops when the nearest-neighbour distance of the points being placed (its 5% quantile, read off the neighbour query) and, when guided, the spread-scaled mean field elevation stop improving for `patience` (default 12) epochs.
 * **High-Dimensional Evaluation Metrics**: Evaluates iterative void-filling on the toroidal distance from each newly placed point to its nearest other point (`toroidal_separation`, shared with [torann](https://github.com/mariolpantunes/torann), normalised by the fair-share radius `geometry.radius_for_count`), alongside wrap-around and projection discrepancies (`wrap_around_discrepancy`, `projection_discrepancy`, normalised so 1.0 = random).
 * **Smart Initialization**: Uses a sequential "Best Candidate" sampling strategy to seed new batches in the most promising void regions without collapsing.
-* **Space-Based Terrain Guidance**: Given the `fitness` of the measured points (**lower = closer to the ground = better**), the space itself acts as an inverse-distance terrain (`attraction.InverseDistance`) built once via buffered leave-one-out cross-validation (`attraction.choose_k`, selecting the optimal neighbourhood count $k$ and field `trust` in $[0, 1]$). During relaxation, uphill movement along the terrain slope (climbing towards higher fitness/cost) is damped without injecting point-source pulls that could collapse the search.
+* **Composed Static Anchor Fields & Space-Based Terrain Guidance (New in v0.8.3)**: Static anchors never move during a call to `esa`, so they are evaluated as two composed static fields in a single native `pairwise_lp` pass without entering `ToroidalNN`: **Field 1** applies ESS's exact repulsion law amortized by compact-support Epanechnikov $R_1$ cluster weights $c_j = 1/m_j$ (exact $K$-duplication invariance), and **Field 2** provides an always-on inverse-distance fitness terrain (**lower = closer to the ground = better**, $k = \min(2^{d+1}, M)$ for $d \le 4$ and all measured anchors for $d > 4$) that damps uphill movement along the terrain slope without injecting point-source pulls.
 
 > **Note:** The library is designed to be compliant with modern Python 3.12+ standards.
 
@@ -124,25 +124,24 @@ new_points = esa(
 
 **How the terrain works:**
 
-1. **Static per call, intensive, and IDW-only**: Only the measured anchors carry
-   true objective values, interpolated by inverse-distance weighting
-   (`attraction.InverseDistance`, the only model that survives high dimensionality
-   without fitting under-determined coefficients). At the start of `esa`,
-   `attraction.choose_k` runs a buffered leave-one-out cross-validation (at
-   buffer $R_1$, the fair-share radius) to choose the optimal neighbourhood count
-   $k \in \{8, 32, 128, M\}$ and compute the field's rank-correlation
-   `trust` in $[0, 1]$. At low dimension it picks local neighbourhoods ($k = 8$);
-   at high dimension ($d \ge 16$) it widens to all anchors so the slope stays
-   informative despite distance concentration.
+1. **Static per call, intensive, and always-on IDW**: Only the measured anchors
+   carry true objective values, interpolated by inverse-distance weighting
+   (the only model that survives high dimensionality without fitting
+   under-determined coefficients). Static anchors are kept out of `ToroidalNN`
+   and evaluated in a single native `pairwise_lp` pass shared between
+   cluster-amortized anchor repulsion (Field 1) and the fitness terrain
+   (Field 2). At low dimension ($d \le 4$), Field 2 uses local neighbourhoods
+   ($k = \min(2^{d+1}, M)$) to preserve sharp valleys; at higher dimension ($d > 4$),
+   it uses all measured anchors so the slope stays informative despite distance
+   concentration, and never silently shuts off at high $d$ / small $M$.
 2. **Uphill terrain damping (`damp`)**: No point exerts an attractive pull on
    another point (which would collapse when points accumulate in good regions).
    Instead, particles repel each other and the field slope $\nabla f(x)$
    damps the component of the repulsive force that pushes **uphill** (towards
    higher cost / worse expected fitness), while movement **downhill** towards
    the ground is unbraked.
-3. **Neutral on flat or uninformative landscapes**: A constant `fitness`
-   vector or a deceptive landscape with `trust == 0` produces zero damping and
-   reproduces pure repulsion bit-for-bit.
+3. **Neutral on flat landscapes**: A constant `fitness` vector produces zero
+   damping and reproduces pure repulsion bit-for-bit.
 
 ## Algorithms
 
