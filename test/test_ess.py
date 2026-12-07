@@ -789,9 +789,11 @@ class TestSpaceGuidedLoop(unittest.TestCase):
         """Passing non-constant fitness keeps guidance active even when N0 < D (#17)."""
         stats = {}
         self._run(weight=1.0, stats=stats)
-        self.assertEqual(stats["k_att"], 96)
+        # d=4 <= _LOW_D_ATT_DIM uses local k_att = min(8, n_fit) (#19).
+        self.assertEqual(stats["k_att"], 8)
         self.assertEqual(stats["field_trust"], 1.0)
-        # High-D small-sample (M=40 < D=64): guidance must not silently shut off.
+        # High-D small-sample (M=40 < D=64): guidance must not silently shut off
+        # and uses all measured anchors (k_att = M).
         rng = np.random.default_rng(19)
         anc = rng.random((40, 64))
         bounds = np.column_stack([np.zeros(64), np.ones(64)])
@@ -799,6 +801,7 @@ class TestSpaceGuidedLoop(unittest.TestCase):
         st_hi = {}
         out_guided = ess.esa(anc, bounds, fitness=fit, n=20, seed=0, stats=st_hi)
         out_plain = ess.esa(anc, bounds, n=20, seed=0)
+        self.assertEqual(st_hi["k_att"], 40)
         self.assertGreater(st_hi.get("guide_s", 0.0), 0.0)
         self.assertFalse(np.allclose(out_guided, out_plain))
 
@@ -893,6 +896,54 @@ class TestSpaceGuidedLoop(unittest.TestCase):
         idx2 = ess.ToroidalNN(seed=0, p=1.0)
         out2 = ess.esa(anchors, bounds, n=10, index=idx2, seed=0)
         self.assertEqual(out2.shape, (10, 3))
+
+    def test_low_d_field2_matches_local_idw_k8(self):
+        """At d <= 4, Field 2 restricts IDW elevation and gradient to k=8 nearest anchors (#19)."""
+        rng = np.random.default_rng(29)
+        anchors = rng.random((40, 2))
+        fit = ess_core._rank_normalise(np.sum((anchors - 0.3) ** 2, axis=1))
+        queries = rng.random((25, 2))
+        sf = ess_core._StaticAnchorField(anchors, p=1.0, fit_norm=fit)
+        self.assertEqual(sf.k_att, 8)
+        ref = attraction.InverseDistance(k=8, p=1.0).fit(anchors, fit)
+
+        d_q = sf.distances(queries)
+        est_at = sf.fitness_at_distances(d_q)
+        est_g, grad_g = sf.fitness_guide_from_distances(queries, d_q)
+        ref_est, ref_grad = ref.guide(queries)
+        np.testing.assert_allclose(est_at, ref.at(queries), atol=1e-12)
+        np.testing.assert_allclose(est_g, ref_est, atol=1e-12)
+        np.testing.assert_allclose(grad_g, ref_grad, atol=1e-12)
+
+        # Native kernel path (rows * k_att * dim >= _DENSE_KERNEL_MIN_WORK)
+        big_q = rng.random((600, 4))
+        anc4 = rng.random((40, 4))
+        fit4 = ess_core._rank_normalise(np.sum((anc4 - 0.4) ** 2, axis=1))
+        sf4 = ess_core._StaticAnchorField(anc4, p=1.0, fit_norm=fit4)
+        ref4 = attraction.InverseDistance(k=8, p=1.0).fit(anc4, fit4)
+        est4, grad4 = sf4.fitness_guide_from_distances(big_q, sf4.distances(big_q))
+        ref4_est, ref4_grad = ref4.guide(big_q)
+        np.testing.assert_allclose(est4, ref4_est, atol=1e-12)
+        np.testing.assert_allclose(grad4, ref4_grad, atol=1e-12)
+
+    def test_smart_init_static_two_stage_screening_and_duplication_invariance(self):
+        """_smart_init_static screens pool cleanly and is invariant to anchor duplication."""
+        rng = np.random.default_rng(31)
+        p1 = np.full((1, 8), 0.2)
+        p2 = np.full((1, 8), 0.75)
+        sf1 = ess_core._StaticAnchorField(np.vstack([p1, p2]), p=1.0)
+        sf_dup = ess_core._StaticAnchorField(
+            np.vstack([np.repeat(p1, 10, axis=0), p2]), p=1.0
+        )
+        ex = rng.random((20, 8))
+        s = ess.samplers.UniformSampler()
+        out1 = ess_core._smart_init_static(
+            sf1, 16, 8, np.random.default_rng(7), s, pool=15, existing=ex
+        )
+        out2 = ess_core._smart_init_static(
+            sf_dup, 16, 8, np.random.default_rng(7), s, pool=15, existing=ex
+        )
+        np.testing.assert_allclose(out1, out2, atol=1e-12)
 
     def test_worst_point_replacement_parameter_w(self):
         stats_zero = {}

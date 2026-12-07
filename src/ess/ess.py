@@ -887,6 +887,17 @@ _STATIC_DIST_BLOCK = 262_144
 #: avoid large 3D (rows, cols, dim) NumPy temporaries already around 16k elements.
 _DENSE_KERNEL_MIN_WORK = 16_000
 
+#: Low-dimensional Field 2 locality: at d <= 4, all-anchor IDW over-smooths
+#: local valleys, so restrict Field 2 to the k nearest measured anchors.
+_LOW_D_ATT_DIM = 4
+_LOW_D_K_ATT = 8
+
+#: Two-stage static screening in _smart_init_static: when pool exceeds this
+#: cap, shortlist the top candidates per slot on the static fields (anchor
+#: clearance + Field 2) before computing distances to existing points and
+#: running the sequential intra-round spacing loop.
+_STATIC_SCREEN_KEEP = 6
+
 
 class _StaticAnchorField:
     r"""Immutable anchor repulsion field (Field 1) and IDW fitness terrain (Field 2).
@@ -897,13 +908,14 @@ class _StaticAnchorField:
 
     1. Exact anchor clearance $\min_j d_p(x_i, a_j)$.
     2. **Field 1 (static anchor repulsion):** ESS's exact `metric_fn` amortized
-       by static cluster-multiplicity weights $c_j = 1 / m_j$ (Gaussian kernel
-       with $\sigma = 0.5$ at anchor $R_1$), preventing clustered anchors from
+       by static cluster-multiplicity weights $c_j = 1 / m_j$ (compact-support
+       Epanechnikov kernel at anchor $R_1$), preventing clustered anchors from
        over-repelling candidates while preserving isolated-anchor repulsion and
        exact $K$-duplication invariance.
     3. **Field 2 (static fitness terrain):** Plain always-on `InverseDistance`
        ($w_j = d_p(x, a_j)^{-q}$, $q = 2$, no $c_j$) on the original measured
-       anchors (`fit_norm`).
+       anchors (`fit_norm`), restricted to the $k = 8$ nearest measured anchors
+       for $d \le 4$ and all measured anchors for $d > 4$.
     """
 
     def __init__(
@@ -922,7 +934,11 @@ class _StaticAnchorField:
         )
         self.n_fit = 0 if self.fit_norm is None else int(self.fit_norm.shape[0])
         m, dim = self.anchors.shape
-        self.k_att = self.n_fit
+        self.k_att = (
+            min(_LOW_D_K_ATT, self.n_fit)
+            if dim <= _LOW_D_ATT_DIM
+            else self.n_fit
+        )
         self.all_ids = np.arange(m, dtype=np.int64)
         self.fit_ids = np.arange(self.n_fit, dtype=np.int64)
         if m <= 1:
@@ -1005,18 +1021,34 @@ class _StaticAnchorField:
         """Field 2 elevation reusing `d_anc` (plain IDW on measured anchors)."""
         assert self.fit_norm is not None
         d_fit = d_anc[:, : self.n_fit]
-        exact = d_fit <= 0.0
+        n_q = d_fit.shape[0]
+        local = 0 < self.k_att < self.n_fit
+        if local:
+            idx = np.argpartition(d_fit, self.k_att - 1, axis=1)[:, : self.k_att]
+            d_sel = np.take_along_axis(d_fit, idx, axis=1)
+            y_sel = self.fit_norm[idx]
+        else:
+            d_sel = d_fit
+            y_sel = None
+
+        exact = d_sel <= 0.0
         with np.errstate(divide="ignore", invalid="ignore"):
-            w = np.where(exact, 0.0, d_fit ** (-self.power))
+            w = np.where(exact, 0.0, d_sel ** (-self.power))
         total = w.sum(axis=1)
-        est = np.full(d_fit.shape[0], float(self.fit_norm.mean()), dtype=np.float64)
+        est = np.full(n_q, float(self.fit_norm.mean()), dtype=np.float64)
         ok = total > 0.0
         if ok.any():
-            est[ok] = (w[ok] @ self.fit_norm) / total[ok]
+            if y_sel is not None:
+                est[ok] = (w[ok] * y_sel[ok]).sum(axis=1) / total[ok]
+            else:
+                est[ok] = (w[ok] @ self.fit_norm) / total[ok]
         hit = exact.any(axis=1)
         if hit.any():
             he = exact[hit].astype(np.float64)
-            est[hit] = (he @ self.fit_norm) / he.sum(axis=1)
+            if y_sel is not None:
+                est[hit] = (he * y_sel[hit]).sum(axis=1) / he.sum(axis=1)
+            else:
+                est[hit] = (he @ self.fit_norm) / he.sum(axis=1)
         return est
 
     def fitness_guide_from_distances(
@@ -1026,35 +1058,58 @@ class _StaticAnchorField:
         assert self.fit_norm is not None
         d_fit = d_anc[:, : self.n_fit]
         n_act, dim = active.shape
-        exact = d_fit <= 0.0
+        local = 0 < self.k_att < self.n_fit
+        if local:
+            idx = np.argpartition(d_fit, self.k_att - 1, axis=1)[:, : self.k_att]
+            d_sel = np.take_along_axis(d_fit, idx, axis=1)
+            y_sel = self.fit_norm[idx]
+            n_cols = self.k_att
+        else:
+            idx = None
+            d_sel = d_fit
+            y_sel = None
+            n_cols = self.n_fit
+
+        exact = d_sel <= 0.0
         with np.errstate(divide="ignore", invalid="ignore"):
-            w = np.where(exact, 0.0, d_fit ** (-self.power))
+            w = np.where(exact, 0.0, d_sel ** (-self.power))
         total = w.sum(axis=1)
         est = np.full(n_act, float(self.fit_norm.mean()), dtype=np.float64)
         ok = total > 0.0
         if ok.any():
-            est[ok] = (w[ok] @ self.fit_norm) / total[ok]
+            if y_sel is not None:
+                est[ok] = (w[ok] * y_sel[ok]).sum(axis=1) / total[ok]
+            else:
+                est[ok] = (w[ok] @ self.fit_norm) / total[ok]
         hit = exact.any(axis=1)
         if hit.any():
             he = exact[hit].astype(np.float64)
-            est[hit] = (he @ self.fit_norm) / he.sum(axis=1)
+            if y_sel is not None:
+                est[hit] = (he * y_sel[hit]).sum(axis=1) / he.sum(axis=1)
+            else:
+                est[hit] = (he @ self.fit_norm) / he.sum(axis=1)
 
         out = np.zeros((n_act, dim), dtype=np.float64)
         rows = np.flatnonzero(ok & ~hit)
         if rows.size == 0:
             return est, out
 
+        y_rows = y_sel[rows] if y_sel is not None else self.fit_norm[None, :]
         with np.errstate(divide="ignore", invalid="ignore"):
             coef = np.where(
                 w[rows] > 0.0,
                 (w[rows] / total[rows, None])
-                * (self.fit_norm[None, :] - est[rows, None])
-                / d_fit[rows],
+                * (y_rows - est[rows, None])
+                / d_sel[rows],
                 0.0,
             )
         fit_anchors = self.anchors[: self.n_fit]
-        if rows.size * self.n_fit * dim >= _DENSE_KERNEL_MIN_WORK:
-            b_ids = np.tile(self.fit_ids, (rows.size, 1))
+        if rows.size * n_cols * dim >= _DENSE_KERNEL_MIN_WORK:
+            b_ids = (
+                np.ascontiguousarray(idx[rows], dtype=np.int64)
+                if idx is not None
+                else np.tile(self.fit_ids, (rows.size, 1))
+            )
             weights = np.ascontiguousarray(-self.power * coef, dtype=np.float64)
             out[rows] = _torann_native.weighted_directions(
                 fit_anchors,
@@ -1063,9 +1118,13 @@ class _StaticAnchorField:
                 weights,
             )
         else:
-            for lo, hi in _row_blocks(rows.size, self.n_fit, dim):
+            for lo, hi in _row_blocks(rows.size, n_cols, dim):
                 r = rows[lo:hi]
-                disp = active[r, None, :] - fit_anchors[None, :, :]
+                if idx is not None:
+                    nbrs = fit_anchors[idx[r]]
+                    disp = active[r, None, :] - nbrs
+                else:
+                    disp = active[r, None, :] - fit_anchors[None, :, :]
                 disp -= np.round(disp)
                 grad = np.sign(disp)
                 norms = np.abs(grad).sum(axis=2, keepdims=True)
@@ -1121,29 +1180,67 @@ def _smart_init_static(
         if f_hat_flat is not None:
             f_hat_flat[lo:hi] = static_field.fitness_at_distances(d_blk)
 
+    novelty = novelty_flat.reshape(n_new, pool)
+    f_hat = None if f_hat_flat is None else f_hat_flat.reshape(n_new, pool)
+    slots = candidates.reshape(n_new, pool, dim)
+
+    # Two-stage static screening: shortlist top candidates per slot on anchor
+    # clearance (+ Field 2) before existing-point distances and intra-round spacing.
+    if pool > _STATIC_SCREEN_KEEP and (
+        n_new > 1 or (existing is not None and existing.shape[0] > 0)
+    ):
+        keep = _STATIC_SCREEN_KEEP
+        if f_hat is None:
+            screen_score = novelty
+        else:
+            mu_n = novelty.mean(axis=1, keepdims=True)
+            sd_n = novelty.std(axis=1, keepdims=True)
+            z_n = np.where(
+                sd_n > 0.0,
+                (novelty - mu_n) / np.where(sd_n > 0.0, sd_n, 1.0),
+                0.0,
+            )
+            mu_f = f_hat.mean(axis=1, keepdims=True)
+            sd_f = f_hat.std(axis=1, keepdims=True)
+            z_f = np.where(
+                sd_f > 0.0,
+                (f_hat - mu_f) / np.where(sd_f > 0.0, sd_f, 1.0),
+                0.0,
+            )
+            screen_score = z_n - fitness_weight * z_f
+        top_idx = np.argpartition(screen_score, -keep, axis=1)[:, -keep:]
+        row_idx = np.arange(n_new)[:, None]
+        slots = slots[row_idx, top_idx]
+        novelty = novelty[row_idx, top_idx]
+        if f_hat is not None:
+            f_hat = f_hat[row_idx, top_idx]
+        pool = keep
+
     if existing is not None and existing.shape[0] > 0:
+        flat_slots = np.ascontiguousarray(slots.reshape(n_new * pool, dim))
+        n_screen = flat_slots.shape[0]
         ex_step = max(1, _STATIC_DIST_BLOCK // max(1, existing.shape[0]))
         ex_c = np.ascontiguousarray(existing, dtype=np.float64)
-        for lo in range(0, n_cand, ex_step):
-            hi = min(lo + ex_step, n_cand)
+        nov_ex = np.empty(n_screen, dtype=np.float64)
+        for lo in range(0, n_screen, ex_step):
+            hi = min(lo + ex_step, n_screen)
             d_ex = _torann_native.pairwise_lp(
-                np.ascontiguousarray(candidates[lo:hi]),
+                flat_slots[lo:hi],
                 ex_c,
                 p=static_field.p,
                 rooted=True,
             )
-            np.minimum(novelty_flat[lo:hi], d_ex.min(axis=1), out=novelty_flat[lo:hi])
-
-    novelty = novelty_flat.reshape(n_new, pool)
-    f_hat = None if f_hat_flat is None else f_hat_flat.reshape(n_new, pool)
-    slots = candidates.reshape(n_new, pool, dim)
+            nov_ex[lo:hi] = d_ex.min(axis=1)
+        np.minimum(novelty, nov_ex.reshape(n_new, pool), out=novelty)
 
     best = np.empty(n_new, dtype=np.intp)
     for i in range(n_new):
         if f_hat is None:
             best[i] = novelty[i].argmax()
         else:
-            best[i] = (_zscore(novelty[i]) - fitness_weight * _zscore(f_hat[i])).argmax()
+            best[i] = (
+                _zscore(novelty[i]) - fitness_weight * _zscore(f_hat[i])
+            ).argmax()
         if pool == 1 or i + 1 == n_new:
             continue
         gap = np.abs(slots[i + 1 :] - slots[i, best[i]])
