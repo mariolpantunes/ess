@@ -29,7 +29,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          # Pinned, and matching requirements.txt. Unpinned, a linter
+          # Pinned. Unpinned, a linter
           # release that enables new rules by default fails a PR that changed
           # none of the code it flags -- which is what happened at ruff 0.16.
           # Pinned in pyproject's `dev` extra, the single source of truth

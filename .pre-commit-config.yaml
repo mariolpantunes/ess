@@ -62,7 +62,7 @@ repos:
           [ -n "$eds" ] && venv/bin/pip uninstall -y -q $eds;
           venv/bin/pip install -q --upgrade ".[dev]"'
         language: system
-        files: '(\.py$|^pyproject\.toml$|^requirements\.txt$)'
+        files: '(\.py$|^pyproject\.toml$)'
         pass_filenames: false
 
       - id: ruff
