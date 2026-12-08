@@ -18,14 +18,14 @@ constructions simple enough that they cannot themselves be wrong:
   `dart` approximates the quantity it claims to.
 
 Everything measures **toroidal L1**, the metric ESS optimises, via
-`torann.brute.pairwise_l1` — one implementation of the wrap rather than a
+`torann.native.min_lp_distance` — one implementation of the wrap rather than a
 private copy that can drift from it.
 """
 
 from __future__ import annotations
 
 import numpy as np
-from torann.brute import pairwise_l1
+from torann import native as _torann_native
 
 __all__ = ["dart", "grid_oracle", "random_fill"]
 
@@ -111,7 +111,7 @@ def dart(
     if not sequential:
         cand = rng.random((n * k_cand, dim))
         if static.shape[0]:
-            d = pairwise_l1(cand, static).min(axis=1)
+            d = _torann_native.min_lp_distance(cand, static, p=1.0, rooted=True)
         else:
             d = rng.random(n * k_cand)  # nothing to be far from
         best = d.reshape(n, k_cand).argmax(axis=1)
@@ -122,7 +122,8 @@ def dart(
     for i in range(n):
         cand = rng.random((k_cand, dim))
         if ref.shape[0]:
-            placed[i] = cand[int(np.argmax(pairwise_l1(cand, ref).min(axis=1)))]
+            d = _torann_native.min_lp_distance(cand, ref, p=1.0, rooted=True)
+            placed[i] = cand[int(np.argmax(d))]
         else:
             placed[i] = cand[0]
         ref = np.vstack((ref, placed[i][None, :]))
@@ -212,11 +213,14 @@ def grid_oracle(
     grid = np.stack(np.meshgrid(*([axis] * dim), indexing="ij"), axis=-1)
     grid = grid.reshape(-1, dim)
 
+    if static.shape[0] == 0:
+        return lower + grid[0] * span, float("inf")
+
     best_d, best_i = -np.inf, 0
-    block = max(1, 4_000_000 // max(1, static.shape[0]))
+    block = 65_536
     for s in range(0, grid.shape[0], block):
         chunk = np.ascontiguousarray(grid[s : s + block])
-        d = pairwise_l1(chunk, static).min(axis=1)
+        d = _torann_native.min_lp_distance(chunk, static, p=1.0, rooted=True)
         j = int(np.argmax(d))
         if d[j] > best_d:
             best_d, best_i = float(d[j]), s + j

@@ -94,6 +94,14 @@ class TestDart(unittest.TestCase):
             self.assertEqual(dart(self.static, self.b, n=n, seed=0).shape, (0, 3))
             self.assertEqual(random_fill(self.static, self.b, n=n).shape, (0, 3))
 
+    def test_dart_1d_non_contiguous_and_n1(self):
+        b1 = np.array([[0.0, 1.0]])
+        s1 = np.array([[0.02], [0.5], [0.98]])[::2]  # 0.02 and 0.98 -> emptiest at 0.5
+        for seq in (True, False):
+            out = dart(s1, b1, n=1, seed=0, k_cand=512, sequential=seq)
+            self.assertEqual(out.shape, (1, 1))
+            self.assertAlmostEqual(float(out[0, 0]), 0.5, delta=0.05)
+
 
 class TestDartMeasuresTheTorus(unittest.TestCase):
     def test_the_seam_is_not_an_edge(self):
@@ -170,6 +178,14 @@ class TestGridOracle(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             grid_oracle(np.random.default_rng(0).random((5, 8)), b, resolution=64)
         self.assertIn("nodes", str(cm.exception))
+
+    def test_empty_samples_and_1d_oracle(self):
+        pt0, d0 = grid_oracle(np.empty((0, 2)), np.array([[0.0, 1.0]] * 2), resolution=8)
+        self.assertEqual(pt0.shape, (2,))
+        self.assertTrue(np.isinf(d0))
+        pt1, d1 = grid_oracle(np.array([[10.0], [20.0]]), np.array([[10.0, 30.0]]), resolution=16)
+        self.assertEqual(pt1.shape, (1,))
+        self.assertGreater(d1, 0.2)
 
 
 if __name__ == "__main__":

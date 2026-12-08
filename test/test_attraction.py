@@ -214,19 +214,70 @@ class TestChooseK(unittest.TestCase):
         np.testing.assert_allclose(slope, 0.0)
 
     def test_guide_rust_kernel_matches_numpy_path(self):
-        """Compiled weighted_directions path in guide matches the NumPy fallback."""
+        """Compiled weighted_directions_all (all-sources) & weighted_directions (local) match NumPy."""
         rng = np.random.default_rng(11)
-        pos = rng.random((128, 32))
-        val = ((pos - 0.5) ** 2).sum(axis=1)
-        q = rng.random((80, 32))
+
+        def _numpy_guide_ref(pos, val, q, p, power):
+            disp = q[:, None, :] - pos[None, :, :]
+            disp -= np.round(disp)
+            abs_d = np.abs(disp)
+            dist = np.sum(abs_d, axis=2) if p == 1.0 else np.sum(abs_d**p, axis=2) ** (1.0 / p)
+            exact = dist <= 0.0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                w = np.where(exact, 0.0, dist ** (-power))
+            total = w.sum(axis=1)
+            est = np.full(q.shape[0], float(val.mean()), dtype=np.float64)
+            ok = total > 0
+            est[ok] = (w[ok] @ val) / total[ok]
+            hit = exact.any(axis=1)
+            if hit.any():
+                he = exact[hit].astype(np.float64)
+                est[hit] = (he @ val) / he.sum(axis=1)
+            grad_out = np.zeros_like(q)
+            rows = np.flatnonzero(ok & ~hit)
+            if rows.size:
+                coef = w[rows] / total[rows, None] * (val[None, :] - est[rows, None]) / dist[rows]
+                g = np.sign(disp[rows])
+                norms = np.maximum(np.abs(g).sum(axis=2, keepdims=True), 1e-9)
+                grad_out[rows] = -power * np.einsum("qk,qkd->qd", coef, g / norms)
+            return est, grad_out
+
+        # All-sources path (weighted_directions_all): tiny, large, p<1, slices, exact hits, constant
+        for (m, nq, dim) in ((3, 4, 1), (128, 80, 32)):
+            for p in (1.0, 0.5, 0.25):
+                with self.subTest(m=m, nq=nq, dim=dim, p=p):
+                    pos = rng.random((m, dim))
+                    val = ((pos - 0.5) ** 2).sum(axis=1)
+                    q = rng.random((nq * 2, dim))[::2]  # non-contiguous
+                    q[0] = pos[0]  # exact hit
+                    model = attraction.InverseDistance(k=m, p=p).fit(pos, val)
+                    est_got, grad_got = model.guide(q)
+                    est_ref, grad_ref = _numpy_guide_ref(pos, val, q, p, model.power)
+                    np.testing.assert_allclose(est_got, est_ref, rtol=1e-12, atol=1e-12)
+                    np.testing.assert_allclose(grad_got, grad_ref, rtol=1e-12, atol=1e-12)
+
+        # Empty queries & constant values
+        model_c = attraction.InverseDistance(k=5, p=1.0).fit(rng.random((5, 3)), np.ones(5))
+        e0, g0 = model_c.guide(np.empty((0, 3)))
+        self.assertEqual(e0.shape, (0,))
+        self.assertEqual(g0.shape, (0, 3))
+        ec, gc = model_c.guide(rng.random((6, 3)))
+        np.testing.assert_allclose(ec, 1.0)
+        np.testing.assert_allclose(gc, 0.0, atol=1e-14)
+
+        # Local path (k < m, compiled weighted_directions vs NumPy fallback)
+        pos_l = rng.random((128, 32))
+        val_l = ((pos_l - 0.5) ** 2).sum(axis=1)
+        q_l = rng.random((80, 32))
         for p in (1.0, 0.5):
-            with self.subTest(p=p):
-                model = attraction.InverseDistance(k=128, p=p).fit(pos, val)
-                est_rust, grad_rust = model.guide(q)
+            with self.subTest(local=True, p=p):
+                model_l = attraction.InverseDistance(k=16, p=p).fit(pos_l, val_l)
                 old_min = attraction._KERNEL_MIN_WORK
                 try:
+                    attraction._KERNEL_MIN_WORK = 0
+                    est_rust, grad_rust = model_l.guide(q_l)
                     attraction._KERNEL_MIN_WORK = 10**12
-                    est_np, grad_np = model.guide(q)
+                    est_np, grad_np = model_l.guide(q_l)
                 finally:
                     attraction._KERNEL_MIN_WORK = old_min
                 np.testing.assert_allclose(est_rust, est_np, rtol=1e-13, atol=1e-13)

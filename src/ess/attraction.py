@@ -222,9 +222,7 @@ class InverseDistance:
 
         if kk >= m:
             est = np.full(queries.shape[0], float(self._val.mean()), dtype=np.float64)
-            all_ids = np.arange(m, dtype=np.int64)
             step = max(1, _AT_BLOCK_ELEMENTS // max(1, m))
-            np_step = max(1, _AT_BLOCK_ELEMENTS // max(1, m * max(dim, 1)))
             for lo in range(0, q.shape[0], step):
                 hi = min(lo + step, q.shape[0])
                 q_blk = q[lo:hi]
@@ -247,36 +245,17 @@ class InverseDistance:
                 rows = np.flatnonzero(ok & ~hit)
                 if rows.size == 0:
                     continue
-                if rows.size * m * dim >= _KERNEL_MIN_WORK:
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        coef = np.where(
-                            w[rows] > 0.0,
-                            w[rows] / total[rows, None]
-                            * (self._val[None, :] - est_blk[rows, None]) / dist[rows],
-                            0.0,
-                        )
-                    b_ids = np.tile(all_ids, (rows.size, 1))
-                    weights = np.ascontiguousarray(-self.power * coef, dtype=np.float64)
-                    out[lo:hi][rows] = _torann_native.weighted_directions(
-                        self._pos, np.ascontiguousarray(q_blk[rows]), b_ids, weights
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    coef = np.where(
+                        w[rows] > 0.0,
+                        w[rows] / total[rows, None]
+                        * (self._val[None, :] - est_blk[rows, None]) / dist[rows],
+                        0.0,
                     )
-                else:
-                    for r_lo in range(0, rows.size, np_step):
-                        r = rows[r_lo : r_lo + np_step]
-                        with np.errstate(divide="ignore", invalid="ignore"):
-                            coef = np.where(
-                                w[r] > 0.0,
-                                w[r] / total[r, None]
-                                * (self._val[None, :] - est_blk[r, None]) / dist[r],
-                                0.0,
-                            )
-                        disp = q_blk[r, None, :] - self._pos[None, :, :]
-                        disp -= np.round(disp)
-                        grad = np.sign(disp)
-                        norms = np.maximum(np.abs(grad).sum(axis=2, keepdims=True), 1e-9)
-                        out[lo:hi][r] = -self.power * np.einsum(
-                            "qk,qkd->qd", coef, grad / norms
-                        )
+                weights = np.ascontiguousarray(-self.power * coef, dtype=np.float64)
+                out[lo:hi][rows] = _torann_native.weighted_directions_all(
+                    self._pos, np.ascontiguousarray(q_blk[rows]), weights
+                )
             return est, out
 
         ids, dist = self._index.query(k=kk, queries=q)

@@ -915,17 +915,25 @@ class TestSpaceGuidedLoop(unittest.TestCase):
         np.testing.assert_allclose(est_g, ref_est, atol=1e-12)
         np.testing.assert_allclose(grad_g, ref_grad, atol=1e-12)
 
-        # Native kernel path (rows * k_att * dim >= _DENSE_KERNEL_MIN_WORK)
+        # Native kernel path (rows * k_att * dim >= _KERNEL_MIN_WORK) and NumPy fallback
         big_q = rng.random((200, 4))
         anc4 = rng.random((40, 4))
         fit4 = ess_core._rank_normalise(np.sum((anc4 - 0.4) ** 2, axis=1))
         sf4 = ess_core._StaticAnchorField(anc4, p=1.0, fit_norm=fit4)
         self.assertEqual(sf4.k_att, 32)
         ref4 = attraction.InverseDistance(k=32, p=1.0).fit(anc4, fit4)
-        est4, grad4 = sf4.fitness_guide_from_distances(big_q, sf4.distances(big_q))
+        d_q4 = sf4.distances(big_q)
+        from unittest.mock import patch
+
+        with patch.object(ess_core, "_KERNEL_MIN_WORK", 0):
+            est4_nat, grad4_nat = sf4.fitness_guide_from_distances(big_q, d_q4)
+        with patch.object(ess_core, "_KERNEL_MIN_WORK", 10**12):
+            est4_np, grad4_np = sf4.fitness_guide_from_distances(big_q, d_q4)
         ref4_est, ref4_grad = ref4.guide(big_q)
-        np.testing.assert_allclose(est4, ref4_est, atol=1e-12)
-        np.testing.assert_allclose(grad4, ref4_grad, atol=1e-12)
+        np.testing.assert_allclose(est4_nat, ref4_est, atol=1e-12)
+        np.testing.assert_allclose(grad4_nat, ref4_grad, atol=1e-12)
+        np.testing.assert_allclose(est4_np, ref4_est, atol=1e-12)
+        np.testing.assert_allclose(grad4_np, ref4_grad, atol=1e-12)
 
     def test_smart_init_static_duplication_invariance_and_native_path(self):
         """_smart_init_static is invariant to anchor duplication and covers native intra-round spacing."""
@@ -1060,3 +1068,306 @@ class TestSpaceGuidedLoop(unittest.TestCase):
         out_2d = ess.esa(s_2d, b_2d, n=12, seed=4)
         np.testing.assert_allclose(out_2d[:, 1], 5.0)
         np.testing.assert_allclose(out_2d[:, 0], out_1d[:, 0])
+
+    def test_static_field_min_distances_edge_cases(self):
+        """_StaticAnchorField.min_distances handles empty, m=1, d=1 wrap, slices, p<1."""
+        rng = np.random.default_rng(101)
+        for p in (1.0, 0.5, 0.25, ess_core.geometry.P_MIN):
+            with self.subTest(p=p):
+                anc = rng.random((15, 6))
+                sf = ess_core._StaticAnchorField(anc, p=p)
+                empty = sf.min_distances(np.empty((0, 6)))
+                self.assertEqual(empty.shape, (0,))
+                q = rng.random((24, 6))[::2]  # non-contiguous
+                q[0] = anc[3]  # exact coincidence
+                got = sf.min_distances(q)
+                ref = sf.distances(q).min(axis=1)
+                np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-14)
+                self.assertEqual(got[0], 0.0)
+
+        # Single anchor and 1D seam wrap
+        sf1 = ess_core._StaticAnchorField(np.array([[0.98]]), p=1.0)
+        got1 = sf1.min_distances(np.array([[0.02], [0.98]]))
+        np.testing.assert_allclose(got1, [0.04, 0.0], atol=1e-14)
+
+    def test_static_field_repulsion_weighted_directions_all_edge_cases(self):
+        """Field 1 repulsion via weighted_directions_all covers d=1, cutoffs, slices, stacked."""
+        rng = np.random.default_rng(102)
+        # Empty active
+        sf_e = ess_core._StaticAnchorField(rng.random((5, 4)), p=1.0)
+        self.assertEqual(
+            sf_e.repulsion(np.empty((0, 4)), np.empty((0, 5)), 0.5, ess_core.gaussian_force, rng).shape,
+            (0, 4),
+        )
+        # d=1 single anchor + non-contiguous active + partial & total cutoff
+        anc1 = np.array([[0.95]])
+        sf1 = ess_core._StaticAnchorField(anc1, p=1.0)
+        act1 = np.array([[0.05], [0.50], [0.85], [0.95]])[::2]  # 0.05 (d=0.10) & 0.85 (d=0.10)
+        d1 = sf1.distances(act1)
+        f_none = sf1.repulsion(act1, d1, 0.5, ess_core.gaussian_force, rng, cutoff=0.05)
+        np.testing.assert_array_equal(f_none, np.zeros_like(act1))
+        f_some = sf1.repulsion(act1, d1, 0.5, ess_core.gaussian_force, rng, cutoff=0.2)
+        self.assertGreater(f_some[0, 0], 0.0)  # 0.05 pushed right away from 0.95 across seam
+        self.assertLess(f_some[1, 0], 0.0)  # 0.85 pushed left away from 0.95
+
+        # Agreement across d and p against explicit NumPy reference
+        for d in (1, 2, 8, 64):
+            for p in (1.0, 0.5, ess_core.geometry.P_MIN):
+                with self.subTest(d=d, p=p):
+                    anc = rng.random((12, d))
+                    act = rng.random((14, d))[::2]
+                    sf = ess_core._StaticAnchorField(anc, p=p)
+                    d_anc = sf.distances(act)
+                    got = sf.repulsion(act, d_anc, 0.6, ess_core.gaussian_force, rng)
+                    # Explicit NumPy reference
+                    log_mag = ess_core.gaussian_force(d_anc / 0.6) + sf.log_c[None, :]
+                    m_i = np.max(log_mag, axis=1, keepdims=True)
+                    w = np.exp(log_mag - m_i)
+                    disp = act[:, None, :] - anc[None, :, :]
+                    disp -= np.round(disp)
+                    grad = np.sign(disp)
+                    dirs = grad / np.maximum(np.abs(grad).sum(axis=2, keepdims=True), 1e-9)
+                    ref = np.exp(np.minimum(m_i, np.log(1000.0))) * np.sum(dirs * w[:, :, None], axis=1)
+                    np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+
+    def test_repulsion_and_fitness_guide_fused_and_fallbacks(self):
+        """Fused 3D weighted_directions_all matches separate repulsion + fitness_guide."""
+        rng = np.random.default_rng(103)
+        for d in (5, 8, 32, 64):
+            for p in (1.0, 0.5, 0.25):
+                with self.subTest(d=d, p=p):
+                    anc = rng.random((20, d))
+                    fit = ess_core._rank_normalise(np.sum((anc - 0.5) ** 2, axis=1))
+                    sf = ess_core._StaticAnchorField(anc, p=p, fit_norm=fit)
+                    act = rng.random((16, d))[::2]
+                    d_anc = sf.distances(act)
+                    for cutoff in (None, 0.5 * ess_core.geometry.diameter(d, p)):
+                        f1, est, g = sf.repulsion_and_fitness_guide(
+                            act, d_anc, 0.8, ess_core.gaussian_force, rng, cutoff=cutoff
+                        )
+                        f1_ref = sf.repulsion(
+                            act, d_anc, 0.8, ess_core.gaussian_force, rng, cutoff=cutoff
+                        )
+                        est_ref, g_ref = sf.fitness_guide_from_distances(act, d_anc)
+                        np.testing.assert_allclose(f1, f1_ref, rtol=1e-13, atol=1e-13)
+                        np.testing.assert_allclose(est, est_ref, rtol=1e-13, atol=1e-13)
+                        np.testing.assert_allclose(g, g_ref, rtol=1e-13, atol=1e-13)
+
+        # Edge cases: partial exact hits, all exact hits, duplicate anchors, cutoff=0, empty
+        anc = rng.random((10, 6))
+        anc[1] = anc[0]  # duplicate anchor with distinct fitness
+        fit = np.linspace(0.0, 1.0, 10)
+        sf = ess_core._StaticAnchorField(anc, p=1.0, fit_norm=fit)
+        act_mix = np.vstack([anc[0:1], rng.random((4, 6))])
+        d_mix = sf.distances(act_mix)
+        f1, est, g = sf.repulsion_and_fitness_guide(
+            act_mix, d_mix, 0.7, ess_core.gaussian_force, np.random.default_rng(9)
+        )
+        self.assertTrue(np.all(np.isfinite(f1)))
+        self.assertAlmostEqual(est[0], 0.5 * (fit[0] + fit[1]), places=12)
+        np.testing.assert_array_equal(g[0], np.zeros(6))
+
+        # All exact hits (rows.size == 0)
+        act_hits = anc[[0, 2, 3]].copy()
+        d_hits = sf.distances(act_hits)
+        f1_h, est_h, g_h = sf.repulsion_and_fitness_guide(
+            act_hits, d_hits, 0.7, ess_core.gaussian_force, np.random.default_rng(9)
+        )
+        self.assertTrue(np.all(np.isfinite(f1_h)))
+        np.testing.assert_array_equal(g_h, np.zeros_like(g_h))
+
+        # All outside cutoff -> f_anc == 0, Field 2 still valid
+        act_far = rng.random((4, 6))
+        d_far = sf.distances(act_far)
+        f1_z, est_z, g_z = sf.repulsion_and_fitness_guide(
+            act_far, d_far, 0.7, ess_core.gaussian_force, rng, cutoff=1e-12
+        )
+        np.testing.assert_array_equal(f1_z, np.zeros_like(act_far))
+        est_zr, g_zr = sf.fitness_guide_from_distances(act_far, d_far)
+        np.testing.assert_allclose(est_z, est_zr, atol=1e-13)
+        np.testing.assert_allclose(g_z, g_zr, atol=1e-13)
+
+        # Empty active
+        f1_0, est_0, g_0 = sf.repulsion_and_fitness_guide(
+            np.empty((0, 6)), np.empty((0, 10)), 0.7, ess_core.gaussian_force, rng
+        )
+        self.assertEqual(f1_0.shape, (0, 6))
+        self.assertEqual(est_0.shape, (0,))
+        self.assertEqual(g_0.shape, (0, 6))
+
+        # Low-D fallback (k_att < n_fit) and multi-batch fallback (n_fit < m)
+        anc_lo = rng.random((20, 2))
+        fit_lo = ess_core._rank_normalise(np.sum((anc_lo - 0.4) ** 2, axis=1))
+        sf_lo = ess_core._StaticAnchorField(anc_lo, p=1.0, fit_norm=fit_lo)
+        act_lo = rng.random((6, 2))
+        d_lo = sf_lo.distances(act_lo)
+        f1_l, est_l, g_l = sf_lo.repulsion_and_fitness_guide(
+            act_lo, d_lo, 0.5, ess_core.gaussian_force, rng
+        )
+        np.testing.assert_allclose(
+            f1_l, sf_lo.repulsion(act_lo, d_lo, 0.5, ess_core.gaussian_force, rng), atol=1e-13
+        )
+        est_lr, g_lr = sf_lo.fitness_guide_from_distances(act_lo, d_lo)
+        np.testing.assert_allclose(est_l, est_lr, atol=1e-13)
+        np.testing.assert_allclose(g_l, g_lr, atol=1e-13)
+
+        sf_mb = ess_core._StaticAnchorField(anc, p=1.0, fit_norm=fit[:6])
+        act_mb = rng.random((5, 6))
+        d_mb = sf_mb.distances(act_mb)
+        f1_m, est_m, g_m = sf_mb.repulsion_and_fitness_guide(
+            act_mb, d_mb, 0.7, ess_core.gaussian_force, rng
+        )
+        np.testing.assert_allclose(
+            f1_m, sf_mb.repulsion(act_mb, d_mb, 0.7, ess_core.gaussian_force, rng), atol=1e-13
+        )
+        est_mr, g_mr = sf_mb.fitness_guide_from_distances(act_mb, d_mb)
+        np.testing.assert_allclose(est_m, est_mr, atol=1e-13)
+        np.testing.assert_allclose(g_m, g_mr, atol=1e-13)
+
+    def test_cand_forces_exact_edge_cases(self):
+        """_cand_forces_exact covers n_act=0,1,2,64, d=1 seam wrap, slices, stacked, p<1."""
+        rng = np.random.default_rng(104)
+        for n_act in (0, 1):
+            near, f = ess_core._cand_forces_exact(
+                rng.random((n_act, 4)), 0.5, ess_core.gaussian_force, 1.0, rng
+            )
+            self.assertEqual(near.shape, (n_act,))
+            self.assertEqual(f.shape, (n_act, 4))
+            np.testing.assert_array_equal(f, np.zeros((n_act, 4)))
+            if n_act == 1:
+                self.assertTrue(np.isinf(near[0]))
+
+        # d=1 seam wrap
+        near1, f1 = ess_core._cand_forces_exact(
+            np.array([[0.02], [0.98]]), 0.5, ess_core.gaussian_force, 1.0, rng
+        )
+        np.testing.assert_allclose(near1, [0.04, 0.04], atol=1e-14)
+        self.assertGreater(f1[0, 0], 0.0)
+        self.assertLess(f1[1, 0], 0.0)
+
+        # Match _compute_forces across p=1.0 and p=0.5 with non-contiguous active
+        for p in (1.0, 0.5):
+            act = rng.random((32, 8))[::2]
+            near_e, f_e = ess_core._cand_forces_exact(
+                act, 0.6, ess_core.gaussian_force, p, rng
+            )
+            d_cc = ess_core._torann_native.pairwise_lp(
+                np.ascontiguousarray(act), np.ascontiguousarray(act), p=p, rooted=True
+            )
+            ids = np.tile(np.arange(act.shape[0], dtype=np.int64), (act.shape[0], 1))
+            for i in range(act.shape[0]):
+                d_cc[i, i] = np.inf
+                ids[i, i] = -1
+            f_ref = ess_core._compute_forces(
+                act, np.ascontiguousarray(act), ids, d_cc, 0.6, ess_core.gaussian_force, rng
+            )
+            np.testing.assert_allclose(near_e, d_cc.min(axis=1), rtol=1e-13, atol=1e-14)
+            np.testing.assert_allclose(f_e, f_ref, rtol=1e-12, atol=1e-12)
+
+    def test_smart_init_static_and_index_min_lp_distance_edge_cases(self):
+        """_smart_init_static & _smart_init match brute-force pairwise_lp reference."""
+        rng = np.random.default_rng(105)
+        sampler = ess.samplers.UniformSampler()
+        for p in (1.0, 0.5, ess_core.geometry.P_MIN):
+            for d, n_new, pool in ((1, 1, 1), (1, 5, 8), (6, 8, 12)):
+                with self.subTest(p=p, d=d, n_new=n_new, pool=pool):
+                    anc = rng.random((10, d))
+                    ex = rng.random((6, d))[::2] if d > 1 else np.empty((0, d))
+                    sf = ess_core._StaticAnchorField(anc, p=p)
+                    got = ess_core._smart_init_static(
+                        sf, n_new, d, np.random.default_rng(17), sampler, pool=pool, existing=ex
+                    )
+                    self.assertEqual(got.shape, (n_new, d))
+                    self.assertTrue(np.all((got >= 0.0) & (got < 1.0)))
+
+                    # Brute-force reference with identical rng seed
+                    r_ref = np.random.default_rng(17)
+                    cands = sampler.sample(n_new * pool, d, r_ref).astype(np.float64)
+                    nov = ess_core._torann_native.pairwise_lp(cands, anc, p=p, rooted=True).min(axis=1)
+                    if ex.shape[0] > 0:
+                        nov = np.minimum(
+                            nov,
+                            ess_core._torann_native.pairwise_lp(
+                                cands, np.ascontiguousarray(ex), p=p, rooted=True
+                            ).min(axis=1),
+                        )
+                    nov = nov.reshape(n_new, pool)
+                    slots = cands.reshape(n_new, pool, d)
+                    best = np.empty(n_new, dtype=np.intp)
+                    for i in range(n_new):
+                        best[i] = nov[i].argmax()
+                        if pool > 1 and i + 1 < n_new:
+                            taken = ess_core._torann_native.pairwise_lp(
+                                slots[i + 1 :].reshape(-1, d),
+                                slots[i, best[i]][None, :],
+                                p=p,
+                                rooted=True,
+                            ).reshape(n_new - 1 - i, pool)
+                            np.minimum(nov[i + 1 :], taken, out=nov[i + 1 :])
+                    picked = slots[np.arange(n_new), best]
+                    ref = np.mod(picked + r_ref.uniform(-1e-3, 1e-3, size=picked.shape), 1.0)
+                    np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
+
+        # _smart_init (ToroidalNN path) with p=0.5
+        anc_i = rng.random((12, 4))
+        idx = ess.ToroidalNN(seed=0, p=0.5).fit(anc_i, k=1)
+        out_i = ess_core._smart_init(idx, 8, 4, np.random.default_rng(3), sampler, pool=10, p=0.5)
+        self.assertEqual(out_i.shape, (8, 4))
+        self.assertTrue(np.all((out_i >= 0.0) & (out_i < 1.0)))
+
+    def test_esa_static_end_to_end_modes_and_invariants(self):
+        """End-to-end esa across pure/guided, w=0/w>0, k_nn/radius, p<1, and invariants."""
+        rng = np.random.default_rng(106)
+        from typing import Literal
+
+        cases: tuple[tuple[int, Literal["k_nn", "radius"], float], ...] = (
+            (3, "k_nn", 1.0),
+            (12, "radius", 0.5),
+            (12, "radius", ess_core.geometry.P_MIN),
+        )
+        for d, search_mode, p in cases:
+            with self.subTest(d=d, search_mode=search_mode, p=p):
+                bounds = np.column_stack([np.zeros(d), np.ones(d)])
+                anc = rng.random((24, d))
+                fit = np.sum((anc - 0.5) ** 2, axis=1)
+                # Neutrality: fitness=None vs fitness_weight=0 vs constant fitness
+                out_none = ess.esa(anc, bounds, n=16, p=p, search_mode=search_mode, seed=5)
+                out_w0 = ess.esa(
+                    anc, bounds, fitness=fit, fitness_weight=0.0, n=16, p=p, search_mode=search_mode, seed=5
+                )
+                out_const = ess.esa(
+                    anc, bounds, fitness=np.ones(24), n=16, p=p, search_mode=search_mode, seed=5
+                )
+                np.testing.assert_array_equal(out_none, out_w0)
+                np.testing.assert_array_equal(out_none, out_const)
+
+                # Monotone invariance & guided safety
+                st = {}
+                out_g = ess.esa(
+                    anc, bounds, fitness=fit, n=16, p=p, search_mode=search_mode, w=0.1, seed=5, stats=st
+                )
+                out_g_mono = ess.esa(
+                    anc, bounds, fitness=np.exp(fit * 0.5), n=16, p=p, search_mode=search_mode, w=0.1, seed=5
+                )
+                np.testing.assert_array_equal(out_g, out_g_mono)
+                self.assertTrue(np.all(np.isfinite(out_g)))
+                self.assertTrue(np.all((out_g >= 0.0) & (out_g <= 1.0)))
+                self.assertGreater(st["guide_s"], 0.0)
+                self.assertGreater(st["force_s"], 0.0)
+
+                # Safety: min clearance > 0.25 * R1
+                r1 = ess_core.geometry.radius_for_count(d, 24 + 16, target=1, p=p)
+                d_self = ess_core._torann_native.pairwise_lp(out_g, out_g, p=p, rooted=True)
+                np.fill_diagonal(d_self, np.inf)
+                d_anc = ess_core._torann_native.min_lp_distance(out_g, anc, p=p, rooted=True)
+                min_clear = float(np.minimum(d_self.min(axis=1), d_anc).min())
+                self.assertGreater(min_clear, 0.25 * r1)
+
+        # w=0 vs w=0.2 in pure and guided modes
+        b4 = np.column_stack([np.zeros(4), np.ones(4)])
+        a4 = rng.random((20, 4))
+        f4 = np.sum((a4 - 0.5) ** 2, axis=1)
+        self.assertEqual(ess.esa(a4, b4, n=16, w=0.0, seed=1).shape, (16, 4))
+        self.assertEqual(ess.esa(a4, b4, fitness=f4, n=16, w=0.0, seed=1).shape, (16, 4))
+        self.assertEqual(ess.esa(a4, b4, n=16, w=0.2, seed=1).shape, (16, 4))
+        self.assertEqual(ess.esa(a4, b4, fitness=f4, n=16, w=0.2, seed=1).shape, (16, 4))

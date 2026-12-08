@@ -62,7 +62,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from torann.brute import pairwise_l1
+from torann import native as _torann_native
 from torann.metrics import toroidal_separation
 
 import ess
@@ -79,7 +79,7 @@ VERSION = getattr(ess, "__version__", "dev")
 def score(anchors, new, marginal_dims=8):
     """The metric panel for one batch of new points."""
     n = len(new)
-    void = pairwise_l1(new, anchors).min(axis=1)
+    void = _torann_native.min_lp_distance(new, anchors, p=1.0, rooted=True)
     union = np.vstack([anchors, new])
     dims = range(min(marginal_dims, new.shape[1]))
     disc = np.mean([wrap_around_discrepancy(union[:, [j]]) for j in dims])
